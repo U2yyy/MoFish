@@ -19,7 +19,6 @@ import asyncio
 import argparse
 import shutil
 import subprocess
-import requests
 from collections import deque
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
@@ -41,7 +40,7 @@ except ImportError:
 # 配置
 # ============================================================================
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 API_BASE_URL = "https://open.maimemo.com/open"
 
 
@@ -122,6 +121,7 @@ class MaimemoRESTClient:
     """仅用于获取今日学习进度（已完成/总数/已用时长）"""
 
     def __init__(self, api_token: str):
+        import requests
         self.api_token = api_token.strip()
         self.base_url = API_BASE_URL
         self.session = requests.Session()
@@ -346,7 +346,7 @@ def trigger_boss(console: Console, theme: str = "default") -> None:
 # ============================================================================
 
 def app_base_dir() -> str:
-    entry = sys.executable if getattr(sys, "frozen", False) else __file__
+    entry = os.path.realpath(sys.executable) if getattr(sys, "frozen", False) else __file__
     return os.path.dirname(os.path.abspath(entry))
 
 
@@ -787,9 +787,7 @@ def main(argv=None):
 
     # 启动假日志
     console.print(Text(f"[{_now()}] [INFO] MoFish initializing...", style="cyan"))
-    time.sleep(0.2)
     console.print(Text(f"[{_now()}] [DEBUG] Loading configuration...", style="dim"))
-    time.sleep(0.15)
     add_count = args.add
     progress = {}
     if add_count is None:
@@ -811,7 +809,6 @@ def main(argv=None):
 
     console.clear()
     console.print(Text(f"[{_now()}] [INFO] Starting WebSocket learning session...", style="cyan"))
-    time.sleep(0.4)
 
     client = MaimemoWSClient(ws_token)
     result = asyncio.run(learning_loop(client, console, progress.get("finished", 0),

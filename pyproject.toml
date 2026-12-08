@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mofish"
-version = "0.2.0"
+version = "0.2.1"
 description = "伪装成日志输出的墨墨背单词终端客户端"
 readme = "README.md"
 license = {file = "LICENSE"}

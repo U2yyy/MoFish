@@ -49,19 +49,19 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt pyinstaller
-      # readchar 在导入时从发行包元数据读取版本号。
-      - run: pyinstaller --onefile --name mofish --console main.py --copy-metadata readchar --python-option "X utf8"
+      # readchar 在导入时从发行包元数据读取版本号；使用 --onedir 避免每次启动重复解压。
+      - run: pyinstaller --onedir --name mofish --console main.py --copy-metadata readchar --python-option "X utf8"
       - name: Smoke-test executable
         shell: bash
         env:
           EXE: ${{ runner.os == 'Windows' && 'mofish.exe' || 'mofish' }}
         run: |
-          "./dist/$EXE" --version
-          "./dist/$EXE" -h
+          "./dist/mofish/$EXE" --version
+          "./dist/mofish/$EXE" -h
       - if: runner.os != 'Windows'
         run: tar -czf ${{ matrix.asset }} -C dist mofish
       - if: runner.os == 'Windows'
-        run: Compress-Archive -Path dist/mofish.exe -DestinationPath ${{ matrix.asset }}
+        run: Compress-Archive -Path dist/mofish/* -DestinationPath ${{ matrix.asset }}
       - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.asset }}

@@ -21,13 +21,25 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 INSTALL_DIR="$HOME/.local/bin"
+APP_DIR="$HOME/.local/share/mofish"
 curl -fsSL "$url" -o "$tmp/$asset"
-tar -xzf "$tmp/$asset" -C "$tmp" mofish
-chmod +x "$tmp/mofish"
+tar -xzf "$tmp/$asset" -C "$tmp"
 mkdir -p "$INSTALL_DIR"
-mv -f "$tmp/mofish" "$INSTALL_DIR/mofish"
-if [ "$system" = Darwin ]; then
-    xattr -d com.apple.quarantine "$INSTALL_DIR/mofish" 2>/dev/null || true
+if [ -d "$tmp/mofish" ]; then
+    rm -rf "$APP_DIR"
+    mkdir -p "$(dirname "$APP_DIR")"
+    mv "$tmp/mofish" "$APP_DIR"
+    chmod +x "$APP_DIR/mofish"
+    if [ "$system" = Darwin ]; then
+        xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
+    fi
+    ln -sfn "$APP_DIR/mofish" "$INSTALL_DIR/mofish"
+else
+    chmod +x "$tmp/mofish"
+    mv -f "$tmp/mofish" "$INSTALL_DIR/mofish"
+    if [ "$system" = Darwin ]; then
+        xattr -d com.apple.quarantine "$INSTALL_DIR/mofish" 2>/dev/null || true
+    fi
 fi
 
 case ":$PATH:" in

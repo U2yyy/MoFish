@@ -19,8 +19,11 @@
         $zip = Join-Path $tmp $asset
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
         Expand-Archive -LiteralPath $zip -DestinationPath $tmp
+        if (Test-Path -LiteralPath $installDir) {
+            Remove-Item -LiteralPath $installDir -Recurse -Force
+        }
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-        Move-Item -LiteralPath (Join-Path $tmp 'mofish.exe') -Destination (Join-Path $installDir 'mofish.exe') -Force
+        Get-ChildItem -LiteralPath $tmp -Exclude $asset | Move-Item -Destination $installDir -Force
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force
     }

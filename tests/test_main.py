@@ -337,7 +337,7 @@ class CliTests(unittest.TestCase):
             with self.subTest(flag=flag), redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as exc:
                 main.main([flag])
             self.assertEqual(exc.exception.code, 0)
-            self.assertEqual(out.getvalue().strip(), "MoFish 0.2.0")
+            self.assertEqual(out.getvalue().strip(), f"MoFish {main.__version__}")
 
     def test_default_portable_explicit_and_frozen_paths(self):
         portable = self.root / "config.json"
@@ -350,7 +350,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(Path(main.resolve_data_dir(str(portable), "~/history")), self.root / "history")
             exe = self.root / "bin" / "mofish"
             with patch.object(main.sys, "frozen", True, create=True), patch.object(main.sys, "executable", str(exe)):
-                self.assertEqual(Path(main.app_base_dir()), exe.parent)
+                self.assertEqual(Path(main.app_base_dir()).resolve(), exe.parent.resolve())
 
     def test_first_token_is_saved_and_used_for_menu(self):
         for existing in (False, True):
@@ -555,7 +555,7 @@ class CliTests(unittest.TestCase):
             (None, None, False, True), ("", None, False, True),
             ("从 open.maimemo.com 开放平台申请的 token", None, False, True),
             ("rest-test", {"finished": 12, "total": 40}, True, False),
-            ("rest-test", {}, True, True), ("rest-test", main.requests.Timeout(), True, True),
+            ("rest-test", {}, True, True), ("rest-test", TimeoutError("timeout"), True, True),
         ]:
             with self.subTest(token=token, rest_result=rest_result):
                 config = {"ws_token": "local-test"}
