@@ -35,6 +35,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(ws.encode_add_words_request(248, 2),
                          bytes.fromhex("12 05 08 f8 01 10 02"))
 
+    def test_well_familiar_submit_encoding(self):
+        self.assertEqual(ws.encode_submit_request(WORD_ID, "WELL_FAMILIAR", "STUDY_EN_CN", 2030, 767),
+                         b"\x0a\x18" + WORD_ID.encode() + bytes.fromhex("10 04 20 ee 0f 28 ff 05"))
+
     def test_parse_complete_word(self):
         self.assertEqual(ws.parse_get_word_response(GET_WORD), {
             "id": WORD_ID, "voc_id": 42, "spelling": "echo",
@@ -48,6 +52,13 @@ class ProtocolTests(unittest.TestCase):
 class ClientTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.client = ws.MaimemoWSClient("local-test")
+
+    async def test_get_previous_word(self):
+        self.assertEqual(ws.encode_get_word_request(True), b"\x08\x01")
+        with patch.object(self.client, "_request", return_value={"success": True, "data": GET_WORD}) as request:
+            word = await self.client.get_word(back=True)
+        request.assert_awaited_once_with(1002, b"\x08\x01", timeout=10)
+        self.assertEqual(word["id"], WORD_ID)
 
     async def test_pong_matches_all_46_bytes(self):
         ping_id = "00000000-1111-2222-3333-444444444444"

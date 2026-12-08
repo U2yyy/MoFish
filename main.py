@@ -17,6 +17,8 @@ import time
 import random
 import asyncio
 import argparse
+import shutil
+import subprocess
 import requests
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
@@ -83,6 +85,33 @@ async def async_read_key() -> str:
     """在线程池中等待按键，避免阻塞 WebSocket 的 asyncio 接收循环。"""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, read_key)
+
+
+_say_process: Optional[subprocess.Popen] = None
+
+
+def stop() -> None:
+    global _say_process
+    if _say_process is not None and _say_process.poll() is None:
+        try:
+            _say_process.terminate()
+        except ProcessLookupError:
+            pass
+        _say_process.wait()
+    _say_process = None
+
+
+def speak(text: str) -> bool:
+    global _say_process
+    say = shutil.which("say")
+    if not text or not say:
+        return False
+    stop()
+    try:
+        _say_process = subprocess.Popen([say, text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return False
+    return True
 
 
 # ============================================================================
@@ -161,7 +190,10 @@ def render_recall_line(console: Console, spelling: str) -> None:
 
 def render_answer_panel(console: Console, word: Dict[str, Any], status: Optional[str] = None) -> None:
     """渲染答案屏：伪装成 API Response 的 JSON，含释义"""
-    learning = {"FAMILIAR": "认识", "VAGUE": "模糊", "FORGET": "忘记"}.get(status or "", None)
+    learning, color = {
+        "FAMILIAR": ("认识", "bright_green"), "VAGUE": ("模糊", "yellow"),
+        "FORGET": ("忘记", "bright_red"), "WELL_FAMILIAR": ("太简单", "bright_cyan"),
+    }.get(status, (None, "white"))
     payload = {
         "status": "success",
         "code": 200,
@@ -184,7 +216,6 @@ def render_answer_panel(console: Console, word: Dict[str, Any], status: Optional
         if any(k in ln for k in ('"word"', '"phonetic', '"hyphenation"', '"interpretation"', '"difficulty"')):
             lines.append(Text(ln, style="dim cyan"))
         elif '"learning_status"' in ln:
-            color = {"认识": "bright_green", "模糊": "yellow", "忘记": "bright_red"}.get(learning or "", "white")
             lines.append(Text(ln, style=color))
         else:
             lines.append(Text(ln, style="white"))
@@ -319,17 +350,17 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                         finished: int, total: int, data_dir: str,
                         record_enabled: bool = False,
                         hide_judge_hint: bool = False,
-                        add_count: int = 0) -> Dict[str, Any]:
+                        add_count: int = 0, auto_speak: bool = False) -> Dict[str, Any]:
     """
     两屏式背词循环。
-      Phase 1 (recall): 伪装日志显示拼写, 等用户按任意键(b=boss, q=退出)显示释义
-      Phase 2 (judge): 显示释义, 等 1/2/3 判答, 提交云端
+      Phase 1 (recall): 伪装日志显示拼写，按普通键显示释义。
+      Phase 2 (judge): 显示释义，按 1/2/3 判答或按两次 4 斩词，提交云端。
 
     ``add_count > 0`` 时在 init_study 之后、第一次 get_word 之前从绑定词本
     再舀 ``add_count`` 个词进入今日队列。
     finished、total 保留原调用签名，学习屏只使用当前 WS 会话的进度。
     """
-    stats = {"known": 0, "fuzzy": 0, "forgotten": 0}
+    stats = {"known": 0, "fuzzy": 0, "forgotten": 0, "mastered": 0}
     learned: List[Dict] = []
 
     if not await client.connect():
@@ -352,6 +383,7 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
 
         word = await client.get_word()
         submit_reconnect_used = False
+        last_spoken_id = None
 
         while word and word.get("id"):
             if not client.is_alive:
@@ -393,67 +425,77 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
             for _ in range(random.randint(2, 4)):
                 render_recall_line(console, random.choice(noise_pool))
             render_recall_line(console, word["spelling"])  # 真单词 = 最后一行
+            if auto_speak and word["id"] != last_spoken_id:
+                speak(word["spelling"])
+                last_spoken_id = word["id"]
 
             console.print()
             console.print(Text(
-                "  ^ press any key to inspect last task ...   [b] boss  [q] save & quit",
+                "  ^ press any key to inspect last task ...   [p] say  [u] prev  [b] boss  [q] save & quit",
                 style="dim italic",
             ))
 
-            # ---------- 第一屏交互：等用户回忆 ----------
-            # 实测 recall_duration（看单词到揭开答案这段）
             recall_start = time.monotonic()
-            while True:
-                recall_key = await async_read_key()
-                if recall_key == "\n" or (len(recall_key) == 1 and recall_key.isprintable()):
-                    break
-            if recall_key.lower() == "q":
-                break
-            if recall_key.lower() == "b":
-                trigger_boss(console)
-                await async_read_key()
-                # boss 之后回到当前单词，重画
-                continue
-            recall_duration_ms = int((time.monotonic() - recall_start) * 1000)
-
-            # 新连接会重新取词，两屏都要从新词到达后开始计时。
-            if not client.is_alive:
-                continue
-
-            # ---------- 第二屏：显示释义 + 等判答 ----------
-            console.print()
-            render_answer_panel(console, word)
-            console.print()
-            if not hide_judge_hint:
-                console.print(Text(
-                    "  [1] 认识   [2] 模糊   [3] 忘记   [b] boss   [q] save & quit",
-                    style="dim",
-                ))
-
-            # 实测 study_duration（看答案到按 1/2/3 这段）
-            judge_start = time.monotonic()
+            judge_start = None
+            status = None
             while True:
                 k = await async_read_key()
                 kl = k.lower()
                 if kl == "q":
                     return {"stats": stats, "learned": learned}
+                if kl == "p":
+                    if not speak(word["spelling"]):
+                        console.print(Text("  当前系统无法使用 say 发音", style="dim"))
+                    continue
                 if kl == "b":
+                    stop()
                     trigger_boss(console)
                     await async_read_key()
-                    # boss 之后重画当前答案屏
+                    if judge_start is None:
+                        break  # 重画召回屏
                     console.clear()
                     console.print(progress_line)
-                    console.print()
-                    render_answer_panel(console, word)
-                    console.print()
-                    if not hide_judge_hint:
-                        console.print(Text("  [1] 认识   [2] 模糊   [3] 忘记   [b] boss   [q] save & quit", style="dim"))
-                    judge_start = time.monotonic()  # 重计时
-                    continue
-                if kl in ("1", "2", "3"):
-                    status = {"1": "FAMILIAR", "2": "VAGUE", "3": "FORGET"}[kl]
+                elif not client.is_alive:
                     break
-            if not client.is_alive:
+                elif kl == "u":
+                    prev_word = await client.get_word(back=True)
+                    if prev_word and prev_word.get("id") and prev_word["id"] != word["id"]:
+                        word = prev_word
+                        break
+                    if not client.is_alive:
+                        break
+                    console.print(Text("  [!] 没有可回退的上一个单词", style="dim"))
+                    continue
+                elif judge_start is None:
+                    if k != "\n" and not (len(k) == 1 and k.isprintable()):
+                        continue
+                    recall_duration_ms = int((time.monotonic() - recall_start) * 1000)
+                else:
+                    if kl == "4":
+                        console.print(Text("  [!] 再次按 [4] 确认标记为「太简单」，其他键取消", style="yellow"))
+                        confirm = await async_read_key()
+                        if confirm != "4":
+                            if confirm.lower() == "b":
+                                stop()
+                            console.print(Text("  已取消", style="dim"))
+                            continue
+                    status = {"1": "FAMILIAR", "2": "VAGUE", "3": "FORGET", "4": "WELL_FAMILIAR"}.get(kl)
+                    if status:
+                        break
+                    continue
+
+                # 揭开答案，或从 Boss 屏返回判答屏。
+                console.print()
+                render_answer_panel(console, word)
+                console.print()
+                if not hide_judge_hint:
+                    console.print(Text(
+                        "  [1] 认识   [2] 模糊   [3] 忘记   [4] 太简单   "
+                        "[p] 发音   [u] 上一个   [b] boss   [q] save & quit", style="dim",
+                    ))
+                judge_start = time.monotonic()
+
+            if status is None or not client.is_alive:
                 continue
             study_duration_ms = int((time.monotonic() - judge_start) * 1000)
 
@@ -484,12 +526,8 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                         "difficulty": word.get("difficulty") or 0,
                         "progress_after": dict(client.progress),
                     }, data_dir)
-                if status == "FAMILIAR":
-                    stats["known"] += 1
-                elif status == "VAGUE":
-                    stats["fuzzy"] += 1
-                else:
-                    stats["forgotten"] += 1
+                stat = {"FAMILIAR": "known", "VAGUE": "fuzzy", "FORGET": "forgotten", "WELL_FAMILIAR": "mastered"}
+                stats[stat[status]] += 1
                 # 提交成功 → 下一个单词直接来自响应
                 word = client.last_next_word
             elif client.is_alive:
@@ -513,6 +551,7 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
             else:
                 console.print(Text("\n[提示] 学习完成，没有更多单词", style="bright_green"))
     finally:
+        stop()
         await client.close()
 
     return {"stats": stats, "learned": learned}
@@ -646,7 +685,7 @@ def main(argv=None):
                                       progress.get("total", 0), data_dir,
                                       record_enabled=config.get("record_enabled", False),
                                       hide_judge_hint=config.get("hide_judge_hint", False),
-                                      add_count=add_count))
+                                      add_count=add_count, auto_speak=config.get("auto_speak", False)))
     stats = result["stats"]
     learned = result["learned"]
 
@@ -661,6 +700,8 @@ def main(argv=None):
     table.add_row("认识", str(stats["known"]), f"{stats['known']*100//n}%")
     table.add_row("模糊", str(stats["fuzzy"]), f"{stats['fuzzy']*100//n}%")
     table.add_row("忘记", str(stats["forgotten"]), f"{stats['forgotten']*100//n}%")
+    if stats["mastered"]:
+        table.add_row("太简单", str(stats["mastered"]), f"{stats['mastered']*100//n}%")
     table.add_row("总计", str(len(learned)), "100%")
     console.print(table)
     console.print()
@@ -748,6 +789,7 @@ def print_stats(data_dir: str, days: Optional[int]):
     familiar = sum(1 for r in records if r.get("response") == "FAMILIAR")
     vague = sum(1 for r in records if r.get("response") == "VAGUE")
     forget = sum(1 for r in records if r.get("response") == "FORGET")
+    mastered = sum(1 for r in records if r.get("response") == "WELL_FAMILIAR")
 
     # Unique words
     seen = {}
@@ -774,6 +816,8 @@ def print_stats(data_dir: str, days: Optional[int]):
     console.print(f"认识 (FAMILIAR): {familiar} ({familiar*100//n}%)")
     console.print(f"模糊 (VAGUE):    {vague} ({vague*100//n}%)")
     console.print(f"忘记 (FORGET):   {forget} ({forget*100//n}%)")
+    if mastered:
+        console.print(f"太简单 (WELL_FAMILIAR): {mastered} ({mastered*100//n}%)")
     console.print(f"平均回忆耗时：   {avg_recall:.1f} 秒")
     console.print(f"平均判断耗时：   {avg_study:.1f} 秒")
     console.print()
@@ -880,7 +924,7 @@ def print_stats(data_dir: str, days: Optional[int]):
 # 交互式设置
 # ============================================================================
 
-def _render_settings_page(record: bool, hide_hint: bool) -> None:
+def _render_settings_page(record: bool, hide_hint: bool, auto_speak: bool) -> None:
     """渲染设置页。"""
     console = Console()
     console.clear()
@@ -892,44 +936,43 @@ def _render_settings_page(record: bool, hide_hint: bool) -> None:
     console.print()
     cur2 = "[已开启]" if hide_hint else "[已关闭]"
     console.print(Text(f"  [2] 隐藏判答屏底部提示              {cur2}", style="white"))
-    console.print(Text("     开启后不再显示 [1] 认识 [2] 模糊 [3] 忘记", style="dim"))
+    console.print(Text("     开启后隐藏判答屏的按键说明", style="dim"))
     console.print()
-    console.print(Text("  按 [1] / [2] 切换     按 [q] 返回", style="dim"))
+    cur3 = "[已开启]" if auto_speak else "[已关闭]"
+    console.print(Text(f"  [3] 自动朗读单词                    {cur3}", style="white"))
+    console.print(Text("     在召回屏使用 macOS 的 say 朗读单词", style="dim"))
+    console.print()
+    console.print(Text("  按 [1] / [2] / [3] 切换     按 [q] 返回", style="dim"))
 
 
 def run_settings(config: Dict[str, Any], config_file: str, console: Console) -> None:
     """交互式设置页，修改后直接持久化到 config.json。"""
     record = config.get("record_enabled", False)
     hide_hint = config.get("hide_judge_hint", False)
+    auto_speak = config.get("auto_speak", False)
 
     while True:
-        _render_settings_page(record, hide_hint)
+        _render_settings_page(record, hide_hint, auto_speak)
         k = read_key().lower()
         if k == "1":
             record = not record
         elif k == "2":
             hide_hint = not hide_hint
-        elif k == "q":
-            # 退出前持久化最新状态
-            config["record_enabled"] = record
-            config["hide_judge_hint"] = hide_hint
-            try:
-                with open(config_file, "w", encoding="utf-8") as f:
-                    json.dump(config, f, ensure_ascii=False, indent=4)
-            except Exception:
-                pass
-            return
-        else:
+        elif k == "3":
+            auto_speak = not auto_speak
+        elif k != "q":
             continue
 
-        # 每次切换后立即保存
         config["record_enabled"] = record
         config["hide_judge_hint"] = hide_hint
+        config["auto_speak"] = auto_speak
         try:
             with open(config_file, "w", encoding="utf-8") as f:
                 json.dump(config, f, ensure_ascii=False, indent=4)
         except Exception:
             pass
+        if k == "q":
+            return
 
 
 if __name__ == "__main__":

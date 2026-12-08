@@ -64,6 +64,7 @@ class StatsAndInputTests(unittest.TestCase):
         self.assertIn("顽固词 Top 10", text)
         self.assertIn("twice", text)
         self.assertNotIn("once", text)
+        self.assertNotIn("WELL_FAMILIAR", text)
         rows = re.findall(r"^(\d\d-\d\d) [─█]+ (\d+)$", text, re.MULTILINE)
         expected = ([f"12-{d}" for d in range(23, 32)] + [f"01-{d:02}" for d in range(1, 6)])
         self.assertEqual([date for date, count in rows], expected)
@@ -106,7 +107,7 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
     async def test_records_string_id_progress_cap_and_next_from_submit(self):
         self.client.last_next_word = NEXT
         result = await self.learn([" ", "2", "q"], record_enabled=True)
-        self.assertEqual(result["stats"], {"known": 0, "fuzzy": 1, "forgotten": 0})
+        self.assertEqual(result["stats"], {"known": 0, "fuzzy": 1, "forgotten": 0, "mastered": 0})
         record = json.loads((Path(self.directory) / "sessions.jsonl").read_text())
         self.assertEqual(record["voc_id"], WORD["id"])
         self.assertRegex(record["voc_id"], r"^[0-9a-f]{24}$")
@@ -119,6 +120,75 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
         self.client.progress = {}
         await self.learn(["q"])
         self.assertIn("[--------------------] --/--", self.output.getvalue())
+
+    async def test_other_keys_cancel_mastered_and_stay_on_answer(self):
+        result = await self.learn([" ", "4", "q", "4", "b", "4", "1", "2"], record_enabled=True)
+        self.client.submit_response.assert_awaited_once()
+        self.assertEqual(result["stats"]["mastered"], 0)
+        self.assertEqual(result["stats"]["fuzzy"], 1)
+        record = json.loads((Path(self.directory) / "sessions.jsonl").read_text())
+        self.assertEqual(record["response"], "VAGUE")
+
+    async def test_previous_word_restarts_both_clocks_from_either_screen(self):
+        for from_answer in (False, True):
+            with self.subTest(from_answer=from_answer), patch.object(main, "time") as clock:
+                self.client = local_client()
+                self.client.get_word.side_effect = [WORD, NEXT]
+                clock.monotonic.return_value = 0
+                keys = iter(([(10, " ")] if from_answer else []) + [(20, "u"), (22, " "), (25, "1")])
+                def press():
+                    instant, key = next(keys)
+                    clock.monotonic.return_value = instant
+                    return key
+                await self.learn(press)
+                self.assertEqual(self.client.get_word.await_args_list, [call(), call(back=True)])
+                self.client.submit_response.assert_awaited_once_with(
+                    word_id=NEXT["id"], response="FAMILIAR", recall_duration=2000,
+                    study_duration=3000, study_method="STUDY_EN_CN")
+
+    async def test_missing_or_same_previous_word_keeps_current_screen(self):
+        self.client.get_word.side_effect = [WORD, None, WORD, None, WORD]
+        keys = iter(["u", "u", " ", "u", "u", "2"])
+        def press():
+            key = next(keys)
+            if key == " ":
+                self.assertNotIn('"interpretation"', self.output.getvalue())
+            return key
+        result = await self.learn(press)
+        self.assertEqual(result["learned"], [{"spelling": "echo", "id": WORD["id"], "status": "VAGUE"}])
+        self.assertEqual(self.output.getvalue().count("没有可回退的上一个单词"), 4)
+
+    async def test_speech_on_both_screens_stops_on_replay_boss_and_exit(self):
+        self.client.last_next_word = NEXT
+        spoken, processes = [], []
+        def launch(argv, **kwargs):
+            if processes:
+                processes[-1].terminate.assert_called_once_with()
+            process = Mock()
+            process.poll.return_value = None
+            processes.append(process)
+            spoken.append(argv[-1])
+            return process
+
+        keys = iter(["\x1b[A", "p", "p", "b", "resume", " ", "p", "b", "resume", "1", "q"])
+        def press():
+            key = next(keys)
+            if key == "resume":
+                processes[-1].terminate.assert_called_once_with()
+            if key == " ":
+                self.assertNotIn('"interpretation"', self.output.getvalue())
+            return key
+        self.client.close.side_effect = lambda: processes[-1].terminate.assert_called_once_with()
+        with patch.object(main.shutil, "which", return_value="/usr/bin/say"), \
+             patch.object(main.subprocess, "Popen", side_effect=launch):
+            await self.learn(press, auto_speak=True)
+        self.assertEqual(spoken, ["echo", "echo", "echo", "echo", "repeat"])
+
+    async def test_missing_say_allows_normal_judgment(self):
+        with patch.object(main.shutil, "which", return_value=None):
+            result = await self.learn(["p", " ", "p", "1"])
+        self.assertEqual(result["stats"]["known"], 1)
+        self.assertEqual(self.output.getvalue().count("当前系统无法使用 say 发音"), 2)
 
     async def test_arrows_do_not_reveal_or_judge(self):
         for reveal_key in ("a", "9", " ", "\n"):
@@ -259,6 +329,20 @@ class CliTests(unittest.TestCase):
                                                    call.get_word(), call.close()])
         self.assertIn("Added 48 words", self.output.getvalue())
         self.rest.assert_not_called()
+
+    def test_mastered_confirmation_summary_and_offline_stats(self):
+        with patch.object(main, "read_key", side_effect=["s", "1", "3", "q", "y"]), \
+             patch.object(main, "async_read_key", side_effect=[" ", "4", "4"]), patch.object(main, "speak") as speak:
+            self.run_cli()
+        speak.assert_called_once_with("echo")
+        self.assertTrue(json.loads(self.config.read_text())["auto_speak"])
+        self.client.submit_response.assert_awaited_once()
+        self.assertEqual(self.client.submit_response.await_args.kwargs["response"], "WELL_FAMILIAR")
+        record = json.loads((self.root / "data" / "sessions.jsonl").read_text())
+        self.assertEqual(record["response"], "WELL_FAMILIAR")
+        self.assertRegex(self.output.getvalue(), r"太简单[^\n]*\b1\b[^\n]*100%")
+        self.run_cli("--stats")
+        self.assertIn("太简单 (WELL_FAMILIAR): 1 (100%)", self.output.getvalue())
 
     def test_paths_and_offline_stats_from_another_cwd(self):
         elsewhere = self.root / "elsewhere"

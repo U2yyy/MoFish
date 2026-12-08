@@ -7,7 +7,7 @@
 [14:23:17] [DEBUG] Redis HGET dict:resilient -> hit
 [14:23:17] [INFO] webpack: Built module "ephemeral.js" (47KB)
 [14:23:17] [INFO] HTTP GET /api/vocab/perspicacious - 200 OK (124ms)
-  ^ press any key to inspect last task ...   [b] boss  [q] save & quit
+  ^ press any key to inspect last task ...   [p] say  [u] prev  [b] boss  [q] save & quit
 ```
 
 光标始终对着最后一行的"真单词"，看起来像在等编译；按一下键，弹出
@@ -199,7 +199,10 @@ python main.py -h                            # 查看全部参数（也可用 --
 | `1` | 认识 |
 | `2` | 模糊 |
 | `3` | 忘记 |
-| `b` | Boss 键：满屏 fake traceback，按任意键回来 |
+| `4` | 在判答屏连续按两次，确认将当前词永久标为「太简单」。确认时按其他键取消，留在判答屏 |
+| `u` | 两屏都可回到服务端返回的上一个词，从召回屏重新开始。没有上一个词时留在当前屏 |
+| `p` | 在当前屏用 macOS 的 `say` 朗读单词，再按一次从头朗读 |
+| `b` | Boss 键立即停止朗读，显示满屏 fake traceback，按任意键回来 |
 | `q` | 保存当前进度并退出 |
 | `Ctrl-C` | 强制退出 |
 
@@ -207,7 +210,10 @@ python main.py -h                            # 查看全部参数（也可用 --
 
 1. **召回屏**：一堆假日志，光标对准的最后一行是真单词。按普通字符、空格或回车进入下一屏，方向键会被忽略。
 2. **判答屏**：弹出 "API Response 200 OK" 风格的 JSON 面板，露出音标和释义。
-   按 `1/2/3` 判答，自动提交云端，立刻下一个词。
+   按 `1/2/3` 判答，或按两次 `4` 斩词。提交成功后显示下一个词。
+
+在启动菜单按 `s` 进入设置，按 `3` 切换「自动朗读单词」（`auto_speak`，默认关闭）。
+开启后，进入学习和切换单词时，召回屏会自动朗读一次。
 
 ---
 
