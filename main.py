@@ -41,8 +41,7 @@ except ImportError:
 # 配置
 # ============================================================================
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+__version__ = "0.2.0"
 API_BASE_URL = "https://open.maimemo.com/open"
 
 
@@ -346,20 +345,36 @@ def trigger_boss(console: Console, theme: str = "default") -> None:
 # 配置加载
 # ============================================================================
 
+def app_base_dir() -> str:
+    entry = sys.executable if getattr(sys, "frozen", False) else __file__
+    return os.path.dirname(os.path.abspath(entry))
+
+
 def resolve_config_path(path: Optional[str] = None) -> str:
-    return os.path.abspath(os.path.expanduser(path)) if path else CONFIG_FILE
+    if path is not None:
+        return os.path.abspath(os.path.expanduser(path))
+    portable = os.path.join(app_base_dir(), "config.json")
+    if os.path.isfile(portable):
+        return portable
+    return os.path.join(os.path.expanduser("~"), ".mofish", "config.json")
 
 
 def resolve_data_dir(config_file: str, data_dir: str = "data") -> str:
-    return os.path.join(os.path.dirname(config_file), data_dir)
+    return os.path.join(os.path.dirname(config_file), os.path.expanduser(data_dir))
 
 
-def load_config(config_file: str = CONFIG_FILE) -> Dict[str, Any]:
+def load_config(config_file: Optional[str] = None) -> Dict[str, Any]:
     try:
-        with open(config_file, "r", encoding="utf-8") as f:
+        with open(config_file or resolve_config_path(), "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except FileNotFoundError:
         return {}
+
+
+def save_config(config, config_file):
+    os.makedirs(os.path.dirname(config_file), mode=0o700, exist_ok=True)
+    with open(config_file, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=4)
 
 
 def config_theme(config):
@@ -700,6 +715,7 @@ def select_start_action(console, progress, config, config_file) -> Optional[int]
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="MoFish", description="在线背墨墨单词，或离线统计、快刷和导出学习记录。")
+    parser.add_argument("-V", "--version", action="version", version=f"MoFish {__version__}")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--stats", action="store_true", help="查看本地学习记录统计")
     actions.add_argument("--add", type=parse_add_count, metavar="N", help="从绑定词本追加 1–1000 个词并开始学习")
@@ -709,13 +725,18 @@ def main(argv=None):
     parser.add_argument("--days", type=int, help="只使用最近指定天数的记录（统计、快刷、导出）")
     parser.add_argument("--limit", type=parse_limit, metavar="N", help="本次成功提交次数或离线选词数上限")
     parser.add_argument("--theme", choices=THEMES, help="临时覆盖配置中的伪装皮肤")
-    parser.add_argument("--config", metavar="PATH", help="配置文件路径，默认使用脚本目录下的 config.json")
+    parser.add_argument("--config", metavar="PATH", help="指定配置文件，默认优先使用程序同目录的 config.json，其次为 ~/.mofish/config.json")
     args = parser.parse_args(argv)
     if args.output and not args.export:
         parser.error("--output 需要配合 --export 使用")
 
     config_file = resolve_config_path(args.config)
-    config = load_config(config_file)
+    try:
+        config = load_config(config_file)
+    except (OSError, ValueError) as e:
+        if not (args.stats or args.drill or args.export):
+            parser.exit(1, f"无法读取配置 {config_file}：{e}\n")
+        config = {}
     data_dir = resolve_data_dir(config_file, config.get("data_dir", "data"))
 
     if args.stats:
@@ -749,9 +770,20 @@ def main(argv=None):
     ws_token = (config.get("ws_token") or "").strip()
     rest_token = (config.get("rest_token") or "").strip()
 
-    if not ws_token or ws_token in ("从浏览器抓包 tc-apis.maimemo.com 拿到的 token", "在这里粘贴 ws_token"):
-        console.print(Text(f"[错误] 请在 {config_file} 填写 ws_token", style="bold red"))
-        sys.exit(1)
+    missing = ("", "从浏览器抓包 tc-apis.maimemo.com 拿到的 token", "在这里粘贴 ws_token")
+    if ws_token in missing:
+        if sys.stdin.isatty():
+            console.print("登录 www.maimemo.com 网页版并开始学习，在 DevTools 的 Network 中找到 ws_token。")
+            try:
+                ws_token = input("请粘贴 ws_token（回车保存，Ctrl-C 取消）: ").strip()
+            except (KeyboardInterrupt, EOFError):
+                ws_token = ""
+        if ws_token in missing:
+            console.print(Text(f"[错误] 请在 {config_file} 填写 ws_token", style="bold red"))
+            sys.exit(1)
+        config["ws_token"] = ws_token
+        save_config(config, config_file)
+        console.print(Text(f"ws_token 已保存到 {config_file}", style="green"))
 
     # 启动假日志
     console.print(Text(f"[{_now()}] [INFO] MoFish initializing...", style="cyan"))
@@ -1148,16 +1180,19 @@ def run_settings(config: Dict[str, Any], config_file: str, console: Console) -> 
         config["hide_judge_hint"] = hide_hint
         config["auto_speak"] = auto_speak
         try:
-            with open(config_file, "w", encoding="utf-8") as f:
-                json.dump(config, f, ensure_ascii=False, indent=4)
+            save_config(config, config_file)
         except Exception:
             pass
         if k == "q":
             return
 
 
-if __name__ == "__main__":
+def cli():
     try:
         main()
     except KeyboardInterrupt:
         print()
+
+
+if __name__ == "__main__":
+    cli()

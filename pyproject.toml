@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mofish"
+version = "0.2.0"
+description = "伪装成日志输出的墨墨背单词终端客户端"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.8"
+dependencies = ["requests>=2.28", "websockets>=11.0", "rich>=13.0", "readchar>=4.0"]
+
+[project.scripts]
+mofish = "main:cli"
+
+[tool.setuptools]
+py-modules = ["main", "momo_ws"]

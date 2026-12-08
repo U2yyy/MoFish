@@ -21,8 +21,8 @@ fake traceback。
 - [实现效果](#实现效果)
 - [为什么这个项目存在](#为什么这个项目存在)
 - [快速开始（小白请从这里读）](#快速开始小白请从这里读)
-  - [1. 装 Python 和依赖](#1-装-python-和依赖)
-  - [2. 准备 `config.json`](#2-准备-configjson)
+  - [方式一：一键安装（推荐）](#方式一一键安装推荐)
+  - [方式二：源码运行](#方式二源码运行)
   - [3. 获取 token](#3-获取-token)
   - [4. 跑起来](#4-跑起来)
 - [按键说明](#按键说明)
@@ -74,9 +74,34 @@ MoFish/
 
 ## 快速开始（小白请从这里读）
 
-> 如果你已经会用 Python，跳到 [按键说明](#按键说明) 就行。
+### 方式一：一键安装（推荐）
 
-### 1. 装 Python 和依赖
+以下脚本从 GitHub Release 安装单文件程序，免装 Python。安装后新开终端，在任意目录输入 `mofish` 即可开始背词。
+
+**macOS（Apple Silicon）或 Linux（x64）**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/U2yyy/MoFish/main/install.sh | sh
+```
+
+**Windows（x64，PowerShell）**
+
+```powershell
+irm https://raw.githubusercontent.com/U2yyy/MoFish/main/install.ps1 | iex
+```
+
+两个脚本默认安装最新 Release。设置环境变量 `MOFISH_VERSION` 可选定已发布的标签，例如 `v0.2.0`。
+使用 Intel Mac、ARM Linux，或习惯用 uv 管理命令行工具时，可从源码安装全局命令：
+
+```sh
+uv tool install git+https://github.com/U2yyy/MoFish.git
+```
+
+首次运行 `mofish` 时，按提示粘贴 `ws_token` 并回车，程序会创建 `~/.mofish/config.json` 并继续进入学习菜单。获取方法见[网页端 token 截图](#获取-ws_token)。运行 `mofish --version` 可查看版本。
+
+### 方式二：源码运行
+
+#### 1. 装 Python 和依赖
 
 需要 Python **3.8 或更新**。检查一下：
 
@@ -94,7 +119,7 @@ python3 --version
 把这个仓库拉下来：
 
 ```bash
-git clone https://github.com/<你的用户名>/MoFish.git
+git clone https://github.com/U2yyy/MoFish.git
 cd MoFish
 ```
 
@@ -111,9 +136,9 @@ pip install -r requirements.txt
 > 如果 `pip install` 卡住，可以加国内源：
 > `pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple`
 
-### 2. 准备 `config.json`
+#### 2. 准备 `config.json`
 
-仓库里有一份模板叫 `config.example.json`，复制一份：
+源码目录已有 `config.json` 时会优先沿用。要把配置和学习记录留在仓库目录，可先复制模板：
 
 ```bash
 cp config.example.json config.json     # macOS / Linux
@@ -163,6 +188,8 @@ cp config.example.json config.json     # macOS / Linux
 
 ### 4. 跑起来
 
+全局安装后，下面示例中的 `python main.py` 均可写成 `mofish`。
+
 ```bash
 python main.py
 python main.py --add 50                      # 直接追加 50 个词并开始学习
@@ -185,7 +212,7 @@ python main.py -h                            # 查看全部参数（也可用 --
 
 按 `y` 开背，或按 `a` 从已绑定词本追加 1–1000 个词后开背，输入数量时按回车或输入 `q` 返回菜单。
 已学完时可直接输入追加数量。`--add N` 在两种状态下都跳过菜单，实际加入数量由服务端返回。
-默认配置为脚本目录下的 `config.json`。相对 `data_dir` 按所选配置文件的目录解析。
+`--config PATH` 优先于默认路径。单文件程序也支持放在可执行文件旁的 `config.json`。相对 `data_dir` 按所选配置文件的目录解析。
 `--limit N` 接受正整数，每次成功判答都计入本次目标。屏幕顶部仍显示服务端的今日进度。
 
 > **常见踩坑**：

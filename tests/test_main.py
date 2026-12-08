@@ -332,6 +332,66 @@ class CliTests(unittest.TestCase):
     def run_cli(self, *args):
         main.main(["--config", str(self.config), *args])
 
+    def test_version(self):
+        for flag in ("-V", "--version"):
+            with self.subTest(flag=flag), redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as exc:
+                main.main([flag])
+            self.assertEqual(exc.exception.code, 0)
+            self.assertEqual(out.getvalue().strip(), "MoFish 0.2.0")
+
+    def test_default_portable_explicit_and_frozen_paths(self):
+        portable = self.root / "config.json"
+        with patch.dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root)), \
+             patch.object(main, "__file__", str(self.root / "main.py")):
+            self.assertEqual(Path(main.resolve_config_path()), self.root / ".mofish" / "config.json")
+            portable.touch()
+            self.assertEqual(Path(main.resolve_config_path()), portable)
+            self.assertEqual(Path(main.resolve_config_path("~/study.json")), self.config)
+            self.assertEqual(Path(main.resolve_data_dir(str(portable), "~/history")), self.root / "history")
+            exe = self.root / "bin" / "mofish"
+            with patch.object(main.sys, "frozen", True, create=True), patch.object(main.sys, "executable", str(exe)):
+                self.assertEqual(Path(main.app_base_dir()), exe.parent)
+
+    def test_first_token_is_saved_and_used_for_menu(self):
+        for existing in (False, True):
+            config = self.root / ("portable" if existing else ".mofish") / "config.json"
+            settings = {"ws_token": "在这里粘贴 ws_token", "theme": "minimal"} if existing else {}
+            if existing:
+                config.parent.mkdir()
+                config.write_text(json.dumps(settings), encoding="utf-8")
+            with self.subTest(existing=existing), patch.object(main.sys.stdin, "isatty", return_value=True), \
+                 patch("builtins.input", return_value="  pasted-test-token  ") as paste, \
+                 patch.object(main, "read_key", return_value="q") as menu:
+                main.main(["--config", str(config)])
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8")), {**settings, "ws_token": "pasted-test-token"})
+            self.ws.assert_called_with("pasted-test-token")
+            paste.assert_called_once()
+            menu.assert_called_once()
+
+    def test_missing_token_exits_without_writing(self):
+        config = self.root / "missing.json"
+        cases = [(False, None), (True, " "), (True, "在这里粘贴 ws_token"), (True, EOFError), (True, KeyboardInterrupt)]
+        for tty, value in cases:
+            with self.subTest(tty=tty, value=value), patch.object(main.sys.stdin, "isatty", return_value=tty), \
+                 patch("builtins.input", side_effect=[value]) as paste, self.assertRaises(SystemExit) as exc:
+                main.main(["--config", str(config)])
+            self.assertEqual(exc.exception.code, 1)
+            self.assertEqual(paste.call_count, int(tty))
+            self.assertFalse(config.exists())
+        self.ws.assert_not_called()
+        self.rest.assert_not_called()
+
+    def test_unreadable_json_is_preserved_on_startup(self):
+        broken = '{"theme": "minimal",'
+        self.config.write_text(broken, encoding="utf-8")
+        with patch.object(main.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="local-test") as paste, \
+             redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+            self.run_cli()
+        self.assertEqual(exc.exception.code, 1)
+        paste.assert_not_called()
+        self.run_cli("--stats")
+        self.assertEqual(self.config.read_text(encoding="utf-8"), broken)
+
     def write_offline_history(self, **config):
         self.config.write_text(json.dumps({"data_dir": "history", "record_enabled": True, **config}))
         directory = self.root / "history"
@@ -477,7 +537,6 @@ class CliTests(unittest.TestCase):
         original = os.getcwd()
         self.addCleanup(os.chdir, original)
         os.chdir(elsewhere)
-        self.assertEqual(Path(main.resolve_config_path()), Path(main.__file__).parent / "config.json")
         config = main.resolve_config_path("../study.json")
         self.assertEqual(Path(config).resolve(), self.config.resolve())
         for folder in ("history", str(self.root / "absolute")):

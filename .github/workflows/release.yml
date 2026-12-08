@@ -1,0 +1,93 @@
+name: Release
+
+"on":
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "验证已有 tag 的构建（留空使用当前提交）"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BUILD_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BUILD_REF }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+
+  build:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            asset: mofish-macos-arm64.tar.gz
+          - os: ubuntu-latest
+            asset: mofish-linux-x64.tar.gz
+          - os: windows-latest
+            asset: mofish-windows-x64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BUILD_REF }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt pyinstaller
+      # readchar 在导入时从发行包元数据读取版本号。
+      - run: pyinstaller --onefile --name mofish --console main.py --copy-metadata readchar --python-option "X utf8"
+      - name: Smoke-test executable
+        shell: bash
+        env:
+          EXE: ${{ runner.os == 'Windows' && 'mofish.exe' || 'mofish' }}
+        run: |
+          "./dist/$EXE" --version
+          "./dist/$EXE" -h
+      - if: runner.os != 'Windows'
+        run: tar -czf ${{ matrix.asset }} -C dist mofish
+      - if: runner.os == 'Windows'
+        run: Compress-Archive -Path dist/mofish.exe -DestinationPath ${{ matrix.asset }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish release
+        working-directory: release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sha256sum mofish-*.tar.gz mofish-*.zip > SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists. Skipping publication."
+          else
+            gh release create "$GITHUB_REF_NAME" mofish-*.tar.gz mofish-*.zip SHA256SUMS.txt --generate-notes --verify-tag
+          fi
