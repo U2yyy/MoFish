@@ -1,0 +1,326 @@
+import json
+import os
+import re
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
+from io import StringIO
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, call, patch
+
+from rich.console import Console
+
+import main
+
+
+WORD = {"id": "57067be2a172044907c63018", "voc_id": 42, "spelling": "echo"}
+NEXT = {"id": "57067be2a172044907c63019", "voc_id": 43, "spelling": "repeat"}
+
+
+def local_client():
+    client = Mock(spec=main.MaimemoWSClient)
+    client.connect.return_value = True
+    client.initialize.return_value = True
+    client.get_word.return_value = WORD
+    client.submit_response.return_value = True
+    client.progress = {"finished": 252, "total": 252}
+    client.is_alive = True
+    client.last_next_word = None
+    client.last_error = ""
+    return client
+
+
+class StatsAndInputTests(unittest.TestCase):
+    def test_parse_iso_ts_keeps_offsets(self):
+        stamp = "2026-05-22T10:23:45"
+        for suffix, hours in [("Z", 0), ("z", 0), ("+08:00", 8), ("-05:00", -5), ("", 0)]:
+            with self.subTest(suffix=suffix):
+                result = main.parse_iso_ts(stamp + suffix)
+                self.assertEqual(result.utcoffset(), timedelta(hours=hours))
+                self.assertEqual(result.replace(tzinfo=None), datetime(2026, 5, 22, 10, 23, 45))
+        self.assertIsNone(main.parse_iso_ts("bad date"))
+
+    def test_stats_cross_year_and_stubborn_threshold(self):
+        class JanFifth(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2027, 1, 5, 12).astimezone(tz)
+
+        records = []
+        for date, word, status in [
+            ("2026-01-04", "once", "VAGUE"), ("2027-01-04", "once", "FAMILIAR"),
+            ("2026-12-31", "twice", "FORGET"), ("2027-01-01", "twice", "VAGUE"),
+        ]:
+            records.append({"ts": datetime.fromisoformat(date + "T12:00:00").astimezone().isoformat(),
+                            "spelling": word, "response": status})
+        output = StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            for record in records:
+                main.append_session_record(record, directory)
+            with patch.object(main, "datetime", JanFifth), redirect_stdout(output):
+                main.print_stats(directory, None)
+        text = output.getvalue()
+        self.assertIn("顽固词 Top 10", text)
+        self.assertIn("twice", text)
+        self.assertNotIn("once", text)
+        rows = re.findall(r"^(\d\d-\d\d) [─█]+ (\d+)$", text, re.MULTILINE)
+        expected = ([f"12-{d}" for d in range(23, 32)] + [f"01-{d:02}" for d in range(1, 6)])
+        self.assertEqual([date for date, count in rows], expected)
+        self.assertEqual(dict(rows)["01-04"], "1")
+
+    def test_answer_panel_optional_hyphenation(self):
+        for fields in ({}, {"hyphenation": ""}, {"hyphenation": "ech-o"}):
+            with self.subTest(fields=fields):
+                output = StringIO()
+                main.render_answer_panel(Console(file=output, width=100), {**WORD, **fields})
+                if fields.get("hyphenation"):
+                    self.assertIn('"hyphenation": "ech-o"', output.getvalue())
+                else:
+                    self.assertNotIn('"hyphenation"', output.getvalue())
+
+    def test_readkey_normalization_and_ctrl_c(self):
+        keys = ["\r", "\n", "a", "1", " ", "\x1b[A", "\x03"]
+        with patch.object(main, "readchar") as reader:
+            reader.readkey.side_effect = keys
+            self.assertEqual([main.read_key() for _ in keys[:-1]],
+                             ["\n", "\n", "a", "1", " ", "\x1b[A"])
+            with self.assertRaises(KeyboardInterrupt):
+                main.read_key()
+            reader.readchar.assert_not_called()
+
+
+class LearningTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = tmp.name
+        self.output = StringIO()
+        self.console = Console(file=self.output, width=120)
+        self.client = local_client()
+
+    async def learn(self, keys, **kwargs):
+        with patch.object(main, "async_read_key", side_effect=keys):
+            return await main.learning_loop(self.client, self.console, 0, 40, self.directory, **kwargs)
+
+    async def test_records_string_id_progress_cap_and_next_from_submit(self):
+        self.client.last_next_word = NEXT
+        result = await self.learn([" ", "2", "q"], record_enabled=True)
+        self.assertEqual(result["stats"], {"known": 0, "fuzzy": 1, "forgotten": 0})
+        record = json.loads((Path(self.directory) / "sessions.jsonl").read_text())
+        self.assertEqual(record["voc_id"], WORD["id"])
+        self.assertRegex(record["voc_id"], r"^[0-9a-f]{24}$")
+        self.assertEqual(record["progress_after"], {"finished": 252, "total": 252})
+        self.assertEqual(self.output.getvalue().count("[====================] 252/252"), 2)
+        self.assertIn(NEXT["spelling"], self.output.getvalue())
+        self.client.get_word.assert_awaited_once_with()
+
+    async def test_missing_field_22_does_not_use_startup_counts(self):
+        self.client.progress = {}
+        await self.learn(["q"])
+        self.assertIn("[--------------------] --/--", self.output.getvalue())
+
+    async def test_arrows_do_not_reveal_or_judge(self):
+        for reveal_key in ("a", "9", " ", "\n"):
+            with self.subTest(key=reveal_key):
+                self.output.seek(0)
+                self.output.truncate()
+                keys = iter(["\x1b[A", reveal_key, "\x1b[B", "1"])
+                async def press():
+                    key = next(keys)
+                    if key == reveal_key:
+                        self.assertNotIn('"interpretation"', self.output.getvalue())
+                    if key == "\x1b[B":
+                        self.assertIn('"interpretation"', self.output.getvalue())
+                    return key
+                result = await self.learn(press)
+                self.assertEqual(result["stats"]["known"], 1)
+        self.assertFalse((Path(self.directory) / "sessions.jsonl").exists())
+
+    async def test_submit_disconnect_restores_word_and_restarts_both_clocks(self):
+        for restored in (WORD, NEXT):
+            with self.subTest(restored=restored["spelling"]):
+                self.client = local_client()
+                self.client.get_word.side_effect = [WORD, restored]
+                def submit(**kwargs):
+                    if self.client.submit_response.await_count == 1:
+                        self.client.is_alive = False
+                        return False
+                    return True
+                def connect():
+                    self.client.is_alive = True
+                    return True
+                self.client.submit_response.side_effect = submit
+                self.client.connect.side_effect = connect
+                with patch.object(main, "restore_learning_session", wraps=main.restore_learning_session) as restore, \
+                     patch.object(main, "time") as clock:
+                    clock.monotonic.side_effect = [10, 12, 12, 13, 40, 44, 44, 47]
+                    result = await self.learn(["x", "1", "y", "3"])
+                restore.assert_awaited_once_with(self.client, self.console, WORD)
+                self.assertEqual(result["learned"], [
+                    {"spelling": restored["spelling"], "id": restored["id"], "status": "FORGET"}])
+                self.assertEqual(self.client.submit_response.await_args_list, [
+                    call(word_id=WORD["id"], response="FAMILIAR", recall_duration=2000,
+                         study_duration=1000, study_method="STUDY_EN_CN"),
+                    call(word_id=restored["id"], response="FORGET", recall_duration=4000,
+                         study_duration=3000, study_method="STUDY_EN_CN"),
+                ])
+
+    async def test_failed_restore_and_repeated_submit_disconnect_exit(self):
+        for restore_ok in (False, True):
+            with self.subTest(restore_ok=restore_ok):
+                self.client = local_client()
+                def submit(**kwargs):
+                    self.client.is_alive = False
+                    return False
+                def restore(*args):
+                    self.client.is_alive = restore_ok
+                    return WORD if restore_ok else None
+                self.client.submit_response.side_effect = submit
+                with patch.object(main, "restore_learning_session", side_effect=restore) as recovery, \
+                     patch.object(main.asyncio, "sleep"):
+                    result = await self.learn(["x", "2"] * 2, record_enabled=True)
+                self.assertFalse(result["learned"])
+                recovery.assert_awaited_once()
+                self.assertEqual(self.client.submit_response.await_count, 2 if restore_ok else 1)
+                self.client.close.assert_awaited_once()
+                self.assertFalse((Path(self.directory) / "sessions.jsonl").exists())
+                self.assertIn("下次重新运行即可继续", self.output.getvalue())
+                self.output.seek(0)
+                self.output.truncate()
+
+    async def test_lost_final_ack_and_completed_server_queue(self):
+        self.client.get_word.side_effect = [WORD, {"id": "", "progress": {"finished": 40, "total": 40}}]
+        def connect():
+            self.client.is_alive = True
+            return True
+        def disconnect(**kwargs):
+            self.client.is_alive = False
+            return False
+        self.client.connect.side_effect = connect
+        self.client.submit_response.side_effect = disconnect
+        result = await self.learn(["x", "1"], record_enabled=True)
+        self.assertIn("学习完成", self.output.getvalue())
+        self.client.submit_response.assert_awaited_once()
+        self.assertFalse(result["learned"])
+        self.assertFalse((Path(self.directory) / "sessions.jsonl").exists())
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = self.root / "study.json"
+        self.config.write_text(json.dumps({"ws_token": "local-test"}))
+        self.client = local_client()
+        self.client.fetch_progress.return_value = {"finished": 12, "total": 40, "study_time": 60000}
+        self.ws = self.start_patch(main, "MaimemoWSClient", return_value=self.client)
+        self.rest = self.start_patch(main, "MaimemoRESTClient", autospec=True)
+        self.start_patch(main.time, "sleep")
+        self.start_patch(main.asyncio, "sleep")
+        self.output = StringIO()
+        self.console = Console(file=self.output, width=120)
+        self.start_patch(main, "Console", return_value=self.console)
+
+    def start_patch(self, obj, name, **kwargs):
+        patcher = patch.object(obj, name, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def run_cli(self, *args):
+        main.main(["--config", str(self.config), *args])
+
+    def test_add_range_and_help_exit_before_loading_config(self):
+        with patch.object(main, "load_config") as load:
+            for value in ("0", "1001", "1.5"):
+                with self.subTest(value=value), redirect_stderr(StringIO()) as out:
+                    with self.assertRaises(SystemExit) as exc:
+                        self.run_cli("--add", value)
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn("1–1000", out.getvalue())
+            for flag in ("-h", "--help"):
+                with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as exc:
+                    self.run_cli(flag)
+                self.assertEqual(exc.exception.code, 0)
+                for option in ("--config", "--add", "--stats", "--days"):
+                    self.assertIn(option, out.getvalue())
+            load.assert_not_called()
+        self.ws.assert_not_called()
+        self.rest.assert_not_called()
+
+    def test_direct_add_uses_config_and_adds_once_before_first_word(self):
+        self.config.write_text(json.dumps({"ws_token": "custom"}))
+        self.client.add_words.return_value = 48
+        with patch.object(main, "async_read_key", return_value="q"):
+            self.run_cli("--add", "50")
+        self.ws.assert_called_once_with("custom")
+        self.assertEqual(self.client.method_calls, [call.connect(), call.initialize(), call.add_words(50),
+                                                   call.get_word(), call.close()])
+        self.assertIn("Added 48 words", self.output.getvalue())
+        self.rest.assert_not_called()
+
+    def test_paths_and_offline_stats_from_another_cwd(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        original = os.getcwd()
+        self.addCleanup(os.chdir, original)
+        os.chdir(elsewhere)
+        self.assertEqual(Path(main.resolve_config_path()), Path(main.__file__).parent / "config.json")
+        config = main.resolve_config_path("../study.json")
+        self.assertEqual(Path(config).resolve(), self.config.resolve())
+        for folder in ("history", str(self.root / "absolute")):
+            with self.subTest(folder=folder):
+                directory = self.root / folder
+                self.assertEqual(Path(main.resolve_data_dir(config, folder)).resolve(), directory.resolve())
+                self.config.write_text(json.dumps({"data_dir": folder}))
+                main.append_session_record({"spelling": "echo", "response": "FAMILIAR"}, str(directory))
+                main.main(["--stats", "--config", "../study.json"])
+                self.assertIn("共 1 条记录", self.output.getvalue())
+        self.ws.assert_not_called()
+        self.rest.assert_not_called()
+
+    def test_progress_routing(self):
+        for token, rest_result, use_rest, use_ws in [
+            (None, None, False, True), ("", None, False, True),
+            ("从 open.maimemo.com 开放平台申请的 token", None, False, True),
+            ("rest-test", {"finished": 12, "total": 40}, True, False),
+            ("rest-test", {}, True, True), ("rest-test", main.requests.Timeout(), True, True),
+        ]:
+            with self.subTest(token=token, rest_result=rest_result):
+                config = {"ws_token": "local-test"}
+                if token is not None:
+                    config["rest_token"] = token
+                self.config.write_text(json.dumps(config))
+                self.rest.reset_mock()
+                self.ws.reset_mock()
+                rest = self.rest.return_value
+                rest.get_study_progress.side_effect = [rest_result]
+                with patch.object(main, "read_key", return_value="q"):
+                    self.run_cli()
+                self.assertEqual(self.rest.call_count, int(use_rest))
+                self.assertEqual(rest.close.call_count, int(use_rest))
+                self.assertEqual(self.client.fetch_progress.await_count, int(use_ws))
+                self.assertIn("今日进度: 12/40", self.output.getvalue())
+
+    def test_settings_return_redraws_each_menu_and_saves_custom_config(self):
+        for finished, banner in [(12, "今日进度: 12/40"), (40, "今日任务已全部完成")]:
+            with self.subTest(finished=finished):
+                self.output.seek(0)
+                self.output.truncate()
+                self.config.write_text(json.dumps({"ws_token": "local-test"}))
+                self.client.fetch_progress.return_value = {"finished": finished, "total": 40}
+                keys = ["s", "1", "q", "q"] if finished == 12 else ["1", "q"]
+                with patch.object(main, "read_key", side_effect=keys), patch("builtins.input", side_effect=["s", "q"]):
+                    self.run_cli()
+                self.assertEqual(self.output.getvalue().count(banner), 2)
+                self.assertTrue(json.loads(self.config.read_text())["record_enabled"])
+                self.client.get_word.assert_not_awaited()
+
+    def test_unfinished_menu_add_cancel_and_retry(self):
+        with patch.object(main, "read_key", side_effect=["a", "a", "a"]), \
+             patch("builtins.input", side_effect=["", "q", "1001", "1000"]), \
+             patch.object(main, "async_read_key", return_value="q"):
+            self.run_cli()
+        self.assertEqual(self.output.getvalue().count("今日进度: 12/40"), 3)
+        self.client.add_words.assert_awaited_once_with(1000)

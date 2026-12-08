@@ -4,7 +4,7 @@
 MoFish 主入口
 ==============
 
-REST 拿进度 + WebSocket 真背词 + 伪装日志输出 + 单键交互 + Boss 键。
+WebSocket 背词与进度查询，可选 REST 进度查询，伪装日志与单键交互。
 
 作者: U2y
 Python: 3.8+
@@ -26,21 +26,20 @@ from rich.table import Table
 from rich.text import Text
 from rich.panel import Panel
 
-# WebSocket 客户端 + 伪装控制台
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from momo_ws import MaimemoWSClient
 
 try:
-    from readchar import readchar as _readchar
+    import readchar
 except ImportError:
-    _readchar = None
+    readchar = None
 
 
 # ============================================================================
 # 配置
 # ============================================================================
 
-CONFIG_FILE = "config.json"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 API_BASE_URL = "https://open.maimemo.com/open"
 
 
@@ -64,20 +63,20 @@ def append_session_record(record: dict, data_dir: str) -> None:
 # ============================================================================
 
 def read_key() -> str:
-    """单键读取，无需回车。无 readchar 则降级为 input()."""
-    if _readchar is not None:
+    """单键读取，无需回车。优先使用 readkey 避免方向键拆成多个字符。"""
+    reader = getattr(readchar, "readkey", None) or getattr(readchar, "readchar", None)
+    if reader is not None:
         try:
-            ch = _readchar()
-            if ch in ("\r", "\n"):
-                return "\n"
-            if ch == "\x03":  # Ctrl-C
-                raise KeyboardInterrupt
-            return ch
+            ch = reader()
         except KeyboardInterrupt:
             raise
         except Exception:
-            return input().strip()[:1] or "\n"
-    return input().strip()[:1] or "\n"
+            ch = input().strip()[:1] or "\n"
+    else:
+        ch = input().strip()[:1] or "\n"
+    if ch == "\x03":
+        raise KeyboardInterrupt
+    return "\n" if ch in ("\r", "\n") else ch
 
 
 async def async_read_key() -> str:
@@ -105,16 +104,11 @@ class MaimemoRESTClient:
         self.timeout = (10, 30)
 
     def get_study_progress(self) -> Dict[str, Any]:
-        try:
-            resp = self.session.post(
-                f"{self.base_url}/api/v1/study/get_study_progress",
-                json={}, timeout=self.timeout,
-            )
-            if resp.ok:
-                return resp.json().get("data", {}).get("progress", {})
-        except Exception as e:
-            print(f"[错误] 获取学习进度失败: {e}")
-        return {}
+        resp = self.session.post(
+            f"{self.base_url}/api/v1/study/get_study_progress",
+            json={}, timeout=self.timeout,
+        )
+        return resp.json().get("data", {}).get("progress", {}) if resp.ok else {}
 
     def close(self):
         self.session.close()
@@ -179,13 +173,15 @@ def render_answer_panel(console: Console, word: Dict[str, Any], status: Optional
             "difficulty": word.get("difficulty", 0),
         },
     }
+    if word.get("hyphenation"):
+        payload["data"]["hyphenation"] = word["hyphenation"]
     if learning is not None:
         payload["data"]["learning_status"] = learning
 
     json_str = json.dumps(payload, ensure_ascii=False, indent=2)
     lines = []
     for ln in json_str.split("\n"):
-        if any(k in ln for k in ('"word"', '"phonetic', '"interpretation"', '"difficulty"')):
+        if any(k in ln for k in ('"word"', '"phonetic', '"hyphenation"', '"interpretation"', '"difficulty"')):
             lines.append(Text(ln, style="dim cyan"))
         elif '"learning_status"' in ln:
             color = {"认识": "bright_green", "模糊": "yellow", "忘记": "bright_red"}.get(learning or "", "white")
@@ -257,11 +253,17 @@ def trigger_boss(console: Console) -> None:
 # 配置加载
 # ============================================================================
 
-def load_config() -> Dict[str, Any]:
-    if not os.path.exists(CONFIG_FILE):
-        return {}
+def resolve_config_path(path: Optional[str] = None) -> str:
+    return os.path.abspath(os.path.expanduser(path)) if path else CONFIG_FILE
+
+
+def resolve_data_dir(config_file: str, data_dir: str = "data") -> str:
+    return os.path.join(os.path.dirname(config_file), data_dir)
+
+
+def load_config(config_file: str = CONFIG_FILE) -> Dict[str, Any]:
     try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        with open(config_file, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return {}
@@ -289,6 +291,11 @@ async def restore_learning_session(
 
     restored_word = await client.get_word()
     if not restored_word or not restored_word.get("id"):
+        # 最后一词的提交可能已被接收，只是其响应未抵达。
+        progress = (restored_word or {}).get("progress", {})
+        if progress.get("total", 0) > 0 and progress.get("finished", 0) >= progress["total"]:
+            client.last_error = ""
+            return restored_word
         client.last_error = "自动重连后未能恢复当前单词"
         console.print(Text("[错误] 自动重连后未能恢复当前单词", style="bold red"))
         return None
@@ -320,6 +327,7 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
 
     ``add_count > 0`` 时在 init_study 之后、第一次 get_word 之前从绑定词本
     再舀 ``add_count`` 个词进入今日队列。
+    finished、total 保留原调用签名，学习屏只使用当前 WS 会话的进度。
     """
     stats = {"known": 0, "fuzzy": 0, "forgotten": 0}
     learned: List[Dict] = []
@@ -340,29 +348,34 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                 console.print(Text(f"[{_now()}] [WARN] add_words failed; continuing", style="yellow"))
             else:
                 console.print(Text(f"[{_now()}] [INFO] Added {added} words to today's queue", style="cyan"))
-                total += added
             await asyncio.sleep(0.3)
 
         word = await client.get_word()
+        submit_reconnect_used = False
 
         while word and word.get("id"):
             if not client.is_alive:
                 restored_word = await restore_learning_session(client, console, word)
                 if restored_word is None:
+                    console.print(Text("下次重新运行即可继续学习。", style="dim"))
                     break
                 word = restored_word
+                if not word.get("id"):
+                    continue
 
             # 服务端权威进度（WS 自带，VAGUE/FORGET 不会推进 finished）
-            srv_finished = client.progress.get("finished", finished)
-            srv_total = client.progress.get("total", total) or 1
+            srv_finished = client.progress.get("finished", 0)
+            srv_total = client.progress.get("total", 0)
             # 当前正在背的这一个：finished 还没 +1，所以显示 +1 让进度条不挂在上一个数
-            current_global = srv_finished + 1
+            current_global = min(srv_finished + 1, srv_total)
 
             # ---------- 渲染进度 + 第一屏 ----------
             console.clear()
-            filled = int(20 * current_global / srv_total) if srv_total > 0 else 0
+            filled = min(20, max(0, int(20 * current_global / srv_total))) if srv_total else 0
             bar = "=" * filled + "-" * (20 - filled)
-            console.print(Text(f"[{bar}] {current_global}/{srv_total}", style="cyan"))
+            position = f"{current_global}/{srv_total}" if client.progress else "--/--"
+            progress_line = Text(f"[{bar}] {position}", style="cyan")
+            console.print(progress_line)
             console.print()
 
             # 上一轮 submit 的错误持久化提示一次，避免被 clear 吞掉
@@ -390,7 +403,10 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
             # ---------- 第一屏交互：等用户回忆 ----------
             # 实测 recall_duration（看单词到揭开答案这段）
             recall_start = time.monotonic()
-            recall_key = await async_read_key()
+            while True:
+                recall_key = await async_read_key()
+                if recall_key == "\n" or (len(recall_key) == 1 and recall_key.isprintable()):
+                    break
             if recall_key.lower() == "q":
                 break
             if recall_key.lower() == "b":
@@ -400,16 +416,9 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                 continue
             recall_duration_ms = int((time.monotonic() - recall_start) * 1000)
 
-            # 等待按键期间若发生真实网络断线，先恢复服务端当前词。
+            # 新连接会重新取词，两屏都要从新词到达后开始计时。
             if not client.is_alive:
-                previous_word_id = word["id"]
-                restored_word = await restore_learning_session(client, console, word)
-                if restored_word is None:
-                    break
-                word = restored_word
-                if word["id"] != previous_word_id:
-                    # 服务端当前词已经变化，不能把旧词的计时/判答套到新词上。
-                    continue
+                continue
 
             # ---------- 第二屏：显示释义 + 等判答 ----------
             console.print()
@@ -423,7 +432,6 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
 
             # 实测 study_duration（看答案到按 1/2/3 这段）
             judge_start = time.monotonic()
-            restart_with_restored_word = False
             while True:
                 k = await async_read_key()
                 kl = k.lower()
@@ -434,7 +442,7 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                     await async_read_key()
                     # boss 之后重画当前答案屏
                     console.clear()
-                    console.print(Text(f"[{bar}] {current_global}/{srv_total}", style="cyan"))
+                    console.print(progress_line)
                     console.print()
                     render_answer_panel(console, word)
                     console.print()
@@ -444,16 +452,8 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                     continue
                 if kl in ("1", "2", "3"):
                     status = {"1": "FAMILIAR", "2": "VAGUE", "3": "FORGET"}[kl]
-                    if not client.is_alive:
-                        previous_word_id = word["id"]
-                        restored_word = await restore_learning_session(client, console, word)
-                        if restored_word is None:
-                            return {"stats": stats, "learned": learned}
-                        word = restored_word
-                        if word["id"] != previous_word_id:
-                            restart_with_restored_word = True
                     break
-            if restart_with_restored_word:
+            if not client.is_alive:
                 continue
             study_duration_ms = int((time.monotonic() - judge_start) * 1000)
 
@@ -468,12 +468,13 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
             )
 
             if ok:
+                submit_reconnect_used = False
                 learned.append({"spelling": word["spelling"], "id": word["id"], "status": status})
                 if record_enabled:
                     append_session_record({
                         "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
                         "spelling": word["spelling"],
-                        "voc_id": word.get("voc_id") or "",
+                        "voc_id": word.get("id") or "",
                         "response": status,
                         "recall_ms": recall_duration_ms,
                         "study_ms": study_duration_ms,
@@ -491,19 +492,13 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                     stats["forgotten"] += 1
                 # 提交成功 → 下一个单词直接来自响应
                 word = client.last_next_word
-            else:
-                # 服务端断了就别再尝试，友好提示用户
-                if not client.is_alive:
-                    console.print()
-                    console.print(Text(
-                        f"\n[提示] {client.last_error or '连接已断开'}",
-                        style="bold yellow",
-                    ))
-                    console.print(Text("已保存当前学习记录，下次重新运行即可继续。", style="dim"))
-                    await asyncio.sleep(1.5)
-                    break
-                # 提交失败但连接还在：再 get 一次
+            elif client.is_alive:
                 word = await client.get_word()
+            elif submit_reconnect_used:
+                word = None
+            else:
+                # 在循环顶部重连并重新判答，连续提交失败只恢复一次。
+                submit_reconnect_used = True
 
         else:
             # while 自然结束（word 变 None）：分清是真的学完还是断线
@@ -513,7 +508,7 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                     f"\n[提示] {client.last_error or '连接已断开'}",
                     style="bold yellow",
                 ))
-                console.print(Text("已保存当前学习记录，下次重新运行即可继续。", style="dim"))
+                console.print(Text("下次重新运行即可继续学习。", style="dim"))
                 await asyncio.sleep(1.5)
             else:
                 console.print(Text("\n[提示] 学习完成，没有更多单词", style="bright_green"))
@@ -527,14 +522,82 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
 # main
 # ============================================================================
 
-def main():
-    parser = argparse.ArgumentParser(prog="MoFish", add_help=False)
-    parser.add_argument("--stats", action="store_true")
-    parser.add_argument("--days", type=int, default=None)
-    args, _ = parser.parse_known_args()
+def parse_add_count(value: str) -> int:
+    try:
+        count = int(value)
+        if 1 <= count <= 1000:
+            return count
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("加词数量必须是 1–1000 之间的整数")
 
-    config = load_config()
-    data_dir = config.get("data_dir", "data")
+
+def select_start_action(console, progress, config, config_file) -> Optional[int]:
+    """返回追加词数，直接学习为 0，退出为 None。"""
+    finished = progress.get("finished", 0)
+    total = progress.get("total", 0)
+    study_minutes = (progress.get("study_time", 0) or 0) // 60000
+    all_done = total > 0 and finished >= total
+    if progress:
+        console.print(Text(f"[{_now()}] [INFO] Progress: {finished}/{total}, study time: {study_minutes}min", style="cyan"))
+    while True:
+        console.print()
+        console.print(Text("=" * 50, style="dim"))
+        if not progress:
+            console.print(Text("  暂未取得今日进度", style="yellow"))
+        elif all_done:
+            console.print(Text("  今日任务已全部完成", style="bright_green"))
+            console.print(Text(f"  已学习: {finished} 词  |  学习时长: {study_minutes} 分钟", style="dim"))
+        else:
+            console.print(Text(f"  今日进度: {finished}/{total} 词 (剩余 {total - finished} 词)", style="bold cyan"))
+        console.print(Text("=" * 50, style="dim"))
+        console.print()
+
+        choice = "a"
+        if not all_done:
+            console.print(Text("  按 [y] 开始背词  /  [a] 加词  /  [s] 设置  /  其他键退出", style="dim"))
+            choice = read_key().lower()
+            if choice == "y":
+                return 0
+            if choice not in ("a", "s"):
+                console.print(Text("已取消", style="dim"))
+                return None
+        if choice == "a":
+            hint = "回车/q=退出, s=设置" if all_done else "回车/q=返回菜单"
+            while True:
+                try:
+                    raw = input(f"  从词本添加新词数量 (1-1000, {hint}): ").strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    console.print(Text("已退出", style="dim"))
+                    return None
+                if raw in ("", "q", "quit", "exit"):
+                    if all_done:
+                        return None
+                    break
+                if all_done and raw == "s":
+                    choice = "s"
+                    break
+                try:
+                    return parse_add_count(raw)
+                except argparse.ArgumentTypeError as e:
+                    console.print(Text(str(e), style="yellow"))
+        if choice == "s":
+            run_settings(config, config_file, console)
+        console.clear()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="MoFish", description="在终端背墨墨单词、追加今日词量或查看本地统计。")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--stats", action="store_true", help="查看本地学习记录统计")
+    actions.add_argument("--add", type=parse_add_count, metavar="N", help="从绑定词本追加 1–1000 个词并开始学习")
+    parser.add_argument("--days", type=int, help="只统计最近指定天数的记录（配合 --stats）")
+    parser.add_argument("--config", metavar="PATH", help="配置文件路径，默认使用脚本目录下的 config.json")
+    args = parser.parse_args(argv)
+
+    config_file = resolve_config_path(args.config)
+    config = load_config(config_file)
+    data_dir = resolve_data_dir(config_file, config.get("data_dir", "data"))
 
     if args.stats:
         print_stats(data_dir, args.days)
@@ -543,12 +606,11 @@ def main():
     console = Console()
     console.clear()
 
-    ws_token = config.get("ws_token", "")
-    rest_token = config.get("rest_token", "")
+    ws_token = (config.get("ws_token") or "").strip()
+    rest_token = (config.get("rest_token") or "").strip()
 
-    if not ws_token or not rest_token:
-        console.print(Text("[错误] 配置不完整，请检查 config.json", style="bold red"))
-        console.print(Text("需要 ws_token 和 rest_token", style="yellow"))
+    if not ws_token or ws_token in ("从浏览器抓包 tc-apis.maimemo.com 拿到的 token", "在这里粘贴 ws_token"):
+        console.print(Text(f"[错误] 请在 {config_file} 填写 ws_token", style="bold red"))
         sys.exit(1)
 
     # 启动假日志
@@ -556,69 +618,23 @@ def main():
     time.sleep(0.2)
     console.print(Text(f"[{_now()}] [DEBUG] Loading configuration...", style="dim"))
     time.sleep(0.15)
-    console.print(Text(f"[{_now()}] [INFO] Fetching today's study task...", style="cyan"))
-
-    # 拉进度
-    rest = MaimemoRESTClient(rest_token)
-    try:
-        progress = rest.get_study_progress()
-    finally:
-        rest.close()
-
-    finished = progress.get("finished", 0)
-    total = progress.get("total", 0)
-    study_minutes = (progress.get("study_time", 0) or 0) // 60000
-
-    console.print(Text(f"[{_now()}] [INFO] Progress: {finished}/{total}, study time: {study_minutes}min", style="cyan"))
-
-    remaining = max(0, total - finished)
-    all_done = total > 0 and finished >= total
-    add_count = 0
-
-    console.print()
-    console.print(Text("=" * 50, style="dim"))
-    if all_done:
-        console.print(Text("  今日任务已全部完成", style="bright_green"))
-        console.print(Text(f"  已学习: {finished} 词  |  学习时长: {study_minutes} 分钟", style="dim"))
-    else:
-        console.print(Text(f"  今日进度: {finished}/{total} 词 (剩余 {remaining} 词)", style="bold cyan"))
-    console.print(Text("=" * 50, style="dim"))
-    console.print()
-
-    if all_done:
-        # 今日已学完，唯一有意义的动作是从词本再舀些新词
-        while True:
-            prompt = "  从词本添加新词数量 (1-1000, 回车=不加直接退出, s=设置): "
+    add_count = args.add
+    progress = {}
+    if add_count is None:
+        console.print(Text(f"[{_now()}] [INFO] Fetching today's study task...", style="cyan"))
+        if rest_token and rest_token not in ("从 open.maimemo.com 开放平台申请的 token", "在这里粘贴 rest_token"):
+            rest = MaimemoRESTClient(rest_token)
             try:
-                raw = input(prompt).strip().lower()
-            except (KeyboardInterrupt, EOFError):
-                console.print(Text("已退出", style="dim"))
-                return
-            if raw == "s":
-                run_settings(config, CONFIG_FILE, console)
-                continue
-            if raw in ("", "q", "quit", "exit"):
-                return
-            try:
-                n = int(raw)
-            except ValueError:
-                console.print(Text("  请输入数字 1-1000，或 s / q", style="yellow"))
-                continue
-            if n < 1 or n > 1000:
-                console.print(Text("  数量需要在 1-1000 之间", style="yellow"))
-                continue
-            add_count = n
-            break
-    else:
-        while True:
-            console.print(Text("  按 [y] 开始背词  /  [s] 设置  /  其他键退出", style="dim"))
-            ch = read_key().lower()
-            if ch == "s":
-                run_settings(config, CONFIG_FILE, console)
-                continue
-            if ch == "y":
-                break
-            console.print(Text("已取消", style="dim"))
+                progress = rest.get_study_progress()
+            except Exception as e:
+                console.print(Text(f"[WARN] REST 进度查询失败: {e}", style="yellow"))
+            finally:
+                rest.close()
+        if not isinstance(progress, dict) or "total" not in progress:
+            probe = MaimemoWSClient(ws_token)
+            progress = asyncio.run(probe.fetch_progress())
+        add_count = select_start_action(console, progress, config, config_file)
+        if add_count is None:
             return
 
     console.clear()
@@ -626,7 +642,8 @@ def main():
     time.sleep(0.4)
 
     client = MaimemoWSClient(ws_token)
-    result = asyncio.run(learning_loop(client, console, finished, total, data_dir,
+    result = asyncio.run(learning_loop(client, console, progress.get("finished", 0),
+                                      progress.get("total", 0), data_dir,
                                       record_enabled=config.get("record_enabled", False),
                                       hide_judge_hint=config.get("hide_judge_hint", False),
                                       add_count=add_count))
@@ -647,7 +664,10 @@ def main():
     table.add_row("总计", str(len(learned)), "100%")
     console.print(table)
     console.print()
-    console.print(Text("进度已同步到云端", style="dim italic"))
+    if client.last_error:
+        console.print(Text(client.last_error, style="bold yellow"))
+    elif learned:
+        console.print(Text("进度已同步到云端", style="dim italic"))
 
 
 # ============================================================================
@@ -657,14 +677,12 @@ def main():
 def parse_iso_ts(ts_str: str):
     """Parse ISO timestamp, return None on failure."""
     try:
-        # Handle formats like "2026-05-22T10:23:45+08:00" or "2026-05-22T10:23:45"
         ts_str = ts_str.strip()
-        if "+" in ts_str or ts_str.endswith("Z"):
-            dt = datetime.fromisoformat(ts_str)
-        else:
-            dt = datetime.fromisoformat(ts_str).replace(tzinfo=timezone.utc)
-        return dt.astimezone()
-    except Exception:
+        if ts_str.endswith(("Z", "z")):
+            ts_str = ts_str[:-1] + "+00:00"
+        dt = datetime.fromisoformat(ts_str)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+    except (ValueError, AttributeError):
         return None
 
 
@@ -712,7 +730,7 @@ def print_stats(data_dir: str, days: Optional[int]):
 
     all_records = load_session_records(data_dir)
     if not all_records:
-        console.print("[dim]还没有学习记录。先跑 'python main.py' 背几个词。[/dim]")
+        console.print(Text("还没有学习记录。在启动菜单按 [s] 开启记录，成功判答后即可查看统计。", style="dim"))
         return
 
     if days is not None:
@@ -765,7 +783,7 @@ def print_stats(data_dir: str, days: Optional[int]):
     for sp, recs in seen.items():
         cnt = len(recs)
         bad = sum(1 for r in recs if r.get("response") in ("VAGUE", "FORGET"))
-        if bad >= 1 and cnt >= 2:
+        if bad >= 2:
             last_rec = recs[-1]
             stubborn.append({
                 "spelling": sp,
@@ -833,12 +851,12 @@ def print_stats(data_dir: str, days: Optional[int]):
     date_counts: Dict[str, int] = {}
     for i in range(14):
         dt = now - timedelta(days=i)
-        date_counts[dt.strftime("%m-%d")] = 0
+        date_counts[dt.strftime("%Y-%m-%d")] = 0
 
     for r in records:
         dt = parse_iso_ts(r.get("ts", ""))
         if dt:
-            key = dt.strftime("%m-%d")
+            key = dt.astimezone().strftime("%Y-%m-%d")
             if key in date_counts:
                 date_counts[key] += 1
 
@@ -846,8 +864,8 @@ def print_stats(data_dir: str, days: Optional[int]):
     bar_width = 30
 
     console.print(Text("每日学习曲线（最近 14 天）", style="bold cyan"))
-    for day_str in sorted(date_counts.keys()):
-        cnt = date_counts[day_str]
+    for date_key, cnt in sorted(date_counts.items()):
+        day_str = date_key[5:]
         bar_len = int(cnt / max_count * bar_width) if max_count > 0 else 0
         bar = "█" * bar_len
         if bar_len == 0:
@@ -869,7 +887,7 @@ def _render_settings_page(record: bool, hide_hint: bool) -> None:
     console.print(Text("─── MoFish 设置 ───", style="bold cyan"))
     console.print()
     cur = "[已开启]" if record else "[已关闭]"
-    console.print(Text(f"  [1] 学习记录写入 data/sessions.jsonl   {cur}", style="white"))
+    console.print(Text(f"  [1] 学习记录写入 sessions.jsonl   {cur}", style="white"))
     console.print(Text("     开启后每次成功背词会记录一条 JSONL", style="dim"))
     console.print()
     cur2 = "[已开启]" if hide_hint else "[已关闭]"

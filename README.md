@@ -23,7 +23,7 @@ fake traceback。
 - [快速开始（小白请从这里读）](#快速开始小白请从这里读)
   - [1. 装 Python 和依赖](#1-装-python-和依赖)
   - [2. 准备 `config.json`](#2-准备-configjson)
-  - [3. 获取两个 token](#3-获取两个-token)
+  - [3. 获取 token](#3-获取-token)
   - [4. 跑起来](#4-跑起来)
 - [按键说明](#按键说明)
 - [协议 Writeup](#协议-writeup)
@@ -60,14 +60,13 @@ GitHub 上能搜到的墨墨第三方工具基本止步于此。
 MoFish/
 ├── README.md
 ├── LICENSE                  # MIT
-├── main.py                  # CLI 入口：REST 拿进度 + WS 真背词 + 伪装 UI
+├── main.py                  # CLI 入口、伪装 UI 和本地统计
 ├── momo_ws.py               # 核心：WebSocket 协议实现 + 反作弊封顶
 ├── maimemo.proto            # 逆向出来的 .proto 定义（参考用，不参与编译）
 ├── requirements.txt
+├── tests/                   # 纯本地 unittest，用假连接验证协议与交互
 └── config.example.json      # 配置模板
 ```
-
-总共两个 Python 文件，没有任何业务复杂度。
 
 ---
 
@@ -124,24 +123,22 @@ cp config.example.json config.json     # macOS / Linux
 ```json
 {
     "ws_token": "在这里粘贴 ws_token",
-    "rest_token": "在这里粘贴 rest_token"
+    "rest_token": ""
 }
 ```
 
-把两个字段都填上你自己的 token（怎么拿见下一节）。
+只需填写 `ws_token` 即可背词、加词和查看今日进度。`rest_token` 可留空或省略。
 
 > `config.json` 已经在 `.gitignore` 里，**不会** 被 git 追踪。但如果你
 > fork 了这个 repo 想自己发版，再 double check 一次：
 > `git status` 应该看不见 `config.json`。
 
-### 3. 获取两个 token
-
-需要 **两个 token**：
+### 3. 获取 token
 
 | 字段 | 用途 | 从哪拿 |
 |---|---|---|
-| `rest_token` | 显示今日学习进度（已学 N / 总 M） | 见下方 [获取 rest_token](#获取-rest_token) |
-| `ws_token` | 真正的背词通道（取词、提交反馈） | 见下方 [获取 ws_token](#获取-ws_token) |
+| `ws_token`（必填） | 取词、提交反馈、加词、查询今日进度 | 见下方 [获取 ws_token](#获取-ws_token) |
+| `rest_token`（可选） | 启动时优先通过 REST 查询进度，失败时改用 WS | 见下方 [获取 rest_token](#获取-rest_token) |
 
 #### 获取 `rest_token`
 
@@ -160,12 +157,15 @@ cp config.example.json config.json     # macOS / Linux
 > 浏览器登录网页版墨墨——https://www.maimemo.com，点击「开始学习」、打开 DevTools、在Network里面很容易能看到明文存储的token
 
 ⚠️ 两个 token 不通用：开放平台 token **不能**用于 WebSocket，网页端 token
-**不能**用于 REST。务必分别获取。
+**不能**用于 REST。
 
 ### 4. 跑起来
 
 ```bash
 python main.py
+python main.py --add 50                      # 直接追加 50 个词并开始学习
+python main.py --config ~/study/config.json  # 指定配置文件
+python main.py -h                            # 查看全部参数（也可用 --help）
 ```
 
 正常情况下你会看到几行假装在加载配置的日志，然后弹出今日进度：
@@ -175,13 +175,15 @@ python main.py
   今日进度: 12/40 词 (剩余 28 词)
 ==================================================
 
-  按 [y] 开始背词  /  其他键退出
+  按 [y] 开始背词  /  [a] 加词  /  [s] 设置  /  其他键退出
 ```
 
-按 `y` 开背。
+按 `y` 开背，或按 `a` 从已绑定词本追加 1–1000 个词后开背，输入数量时按回车或输入 `q` 返回菜单。
+已学完时可直接输入追加数量。`--add N` 在两种状态下都跳过菜单，实际加入数量由服务端返回。
+默认配置为脚本目录下的 `config.json`。相对 `data_dir` 按所选配置文件的目录解析。
 
 > **常见踩坑**：
-> - `[错误] 配置不完整` → `config.json` 字段没填或拼错。
+> - 提示填写 `ws_token` → 检查提示中的配置文件路径及字段值。
 > - `[错误] Token 验证失败` / `[错误] WebSocket 连接失败` → `ws_token`
 >   不对，或者你用的是开放平台 token（那个是给 REST 用的）。
 > - `[错误] 等待 SYSTEM_READY 超时` → 网络访问 `tc-apis.maimemo.com` 出问题，
@@ -203,7 +205,7 @@ python main.py
 
 学习循环是两屏式：
 
-1. **召回屏**：一堆假日志，光标对准的最后一行是真单词。按任意键进入下一屏。
+1. **召回屏**：一堆假日志，光标对准的最后一行是真单词。按普通字符、空格或回车进入下一屏，方向键会被忽略。
 2. **判答屏**：弹出 "API Response 200 OK" 风格的 JSON 面板，露出音标和释义。
    按 `1/2/3` 判答，自动提交云端，立刻下一个词。
 
@@ -234,6 +236,7 @@ SYSTEM_PING              = 2
 WEBSTUDY_INIT_STUDY      = 1001
 WEBSTUDY_GET_WORD        = 1002
 WEBSTUDY_SUBMIT_RESPONSE = 1003
+WEBSTUDY_ADD_WORDS       = 1011
 ```
 
 ### 2. 三个握手坑
@@ -318,6 +321,8 @@ field 22 (progress sub-message):
 
 完整 proto 定义见 [`maimemo.proto`](./maimemo.proto)。
 
+单 WS token 启动时，客户端初始化会话并取一次词，从 field 22 读进度、field 23 读今日累计时长（毫秒），随后关闭连接。开始学习时重新连接和计时。
+
 ---
 
 ## 免责声明
@@ -330,8 +335,9 @@ field 22 (progress sub-message):
 
 ## 学习记录与统计
 
-每次成功提交都会往 `data/sessions.jsonl` 追一行结构化记录（单词、判答、两段
-耗时、释义、当时的服务端进度）。这份数据完全本地、不入 Git。
+本地记录默认关闭。在启动菜单按 `s` 进入设置，按 `1` 开启后，每次成功提交才会往
+`data_dir` 下的 `sessions.jsonl` 追加单词、判答、两段耗时、释义和当时的服务端进度。
+记录中的 `voc_id` 取自 `WebStudyWord.id`，是 24 位十六进制字符串。
 
 查看统计：
 
