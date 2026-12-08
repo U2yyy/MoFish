@@ -36,6 +36,7 @@ enum WebsocketProtocolEvent {
   WEBSTUDY_INIT_STUDY      = 1001;
   WEBSTUDY_GET_WORD        = 1002;
   WEBSTUDY_SUBMIT_RESPONSE = 1003;
+  WEBSTUDY_ADD_WORDS       = 1011;
 }
 
 // ============================================================================
@@ -49,11 +50,23 @@ message WsWebStudyGetWordRequest {
 }
 
 message WsWebStudySubmitResponseRequest {
-  string voc_id           = 1;  // 单词 ID（WebStudyWord.id，UUID 形式）
+  string voc_id           = 1;  // 原样传入 WebStudyWord.id（24 位十六进制字符串）
   StudyResponse response  = 2;
   StudyMethod  study_method = 3;
   int32 recall_duration   = 4;  // 毫秒
-  int32 study_duration    = 5;  // 毫秒；服务端会校验不得超过实际耗时
+  int32 study_duration    = 5;  // 毫秒，两段时长之和不能超过实际耗时
+}
+
+message WsWebStudyAddWordsRequest {
+  message Options {
+    int32 count = 1;
+    int32 mode = 2;  // 抓包值为 2
+  }
+  Options options = 2;
+}
+
+message WsWebStudyAddWordsResponse {
+  int32 count = 1;  // 服务端实际加入的词数
 }
 
 enum StudyResponse {
@@ -75,7 +88,7 @@ enum StudyMethod {
 // ============================================================================
 
 message WebStudyWord {
-  string id          = 1;  // UUID
+  string id          = 1;  // 24 位十六进制字符串，提交反馈时使用
   int32  voc_id      = 2;  // 数字 ID，与 REST 端 voc-xxx 不互通
   string spelling    = 3;
   string phonetic_us = 4;
@@ -91,10 +104,15 @@ message WebStudyInterpretation {
 }
 
 message WsWebStudyGetWordResponse {
+  message Progress {
+    int32 finished = 1;
+    int32 total = 2;
+  }
   WebStudyWord word                     = 1;
   repeated WebStudyInterpretation interpretations = 2;
   // 字段 3/4 为 phrases/notes，结构略
-  int64 study_time_ms = 23;
+  Progress progress = 22;
+  int64 study_time_ms = 23;  // 今日累计学习时长（毫秒）
 }
 
 message WsWebStudySubmitResponseResponse {

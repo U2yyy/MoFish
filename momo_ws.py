@@ -268,6 +268,7 @@ def parse_get_word_response(buf: bytes) -> Dict[str, Any]:
         "spelling": word.get("spelling", ""),
         "phonetic_us": word.get("phonetic_us", ""),
         "phonetic_uk": word.get("phonetic_uk", ""),
+        "hyphenation": word.get("hyphenation", ""),
         "difficulty": word.get("difficulty", 0),
         "interpretation": "\n".join(interpretations),
         "interpretations": interpretations,
@@ -359,6 +360,7 @@ class MaimemoWSClient:
             print(f"[错误] WebSocket 连接失败: {e}")
             return False
         self._connected = True
+        self.progress = {}
         self._ready_event = asyncio.Event()
         self._recv_task = asyncio.create_task(self._recv_loop())
         try:
@@ -384,6 +386,7 @@ class MaimemoWSClient:
             except Exception:
                 pass
         self.ws = None
+        self._last_word_received_at = None
         for fut in self._pending.values():
             if not fut.done():
                 fut.set_exception(ConnectionError("连接已关闭"))
@@ -477,7 +480,7 @@ class MaimemoWSClient:
             print("[错误] WebSocket 未连接")
             return None
         msg_id = self._next_id()
-        fut: asyncio.Future = asyncio.get_event_loop().create_future()
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[msg_id] = fut
         try:
             await self._send_envelope(msg_id, event, data)
@@ -497,6 +500,18 @@ class MaimemoWSClient:
         """``WEBSTUDY_INIT_STUDY`` —— 学习会话握手。"""
         env = await self._request(EV_WEBSTUDY_INIT_STUDY, b"", timeout=15)
         return env is not None and env.get("success", False)
+
+    async def fetch_progress(self) -> Dict[str, int]:
+        """用独立的短连接读取今日进度，空队列也可以有进度和学习时长。"""
+        try:
+            if not await self.connect() or not await self.initialize():
+                return {}
+            word = await self.get_word()
+            if not word or not self.progress:
+                return {}
+            return {**self.progress, "study_time": word["study_time_ms"]}
+        finally:
+            await self.close()
 
     async def add_words(self, count: int, mode: int = 2) -> Optional[int]:
         """
@@ -518,7 +533,7 @@ class MaimemoWSClient:
         """``WEBSTUDY_GET_WORD`` —— 拉取下一个待背单词。"""
         data = encode_get_word_request(back)
         env = await self._request(EV_WEBSTUDY_GET_WORD, data, timeout=10)
-        if env is None:
+        if env is None or not env.get("success", True):
             return None
         result = parse_get_word_response(env.get("data", b""))
         if result.get("id"):
@@ -533,7 +548,7 @@ class MaimemoWSClient:
         response: str = "FAMILIAR",
         recall_duration: int = 1000,
         study_duration: int = 2000,
-        study_method: str = "STUDY_CN_EN",
+        study_method: str = "STUDY_EN_CN",
     ) -> bool:
         """
         ``WEBSTUDY_SUBMIT_RESPONSE`` —— 提交单词反馈。
@@ -560,11 +575,11 @@ class MaimemoWSClient:
 
         if self._last_word_received_at is not None:
             elapsed_ms = int((time.monotonic() - self._last_word_received_at) * 1000)
-            budget_ms = max(0, elapsed_ms - 100)
+            budget_ms = elapsed_ms - 100
             total = recall_duration + study_duration
             if total > budget_ms and total > 0:
                 # 等比例缩放，保住两段相对比例
-                ratio = budget_ms / total
+                ratio = max(0, budget_ms) / total
                 recall_duration = max(MIN_DURATION_MS, int(recall_duration * ratio))
                 study_duration = max(MIN_DURATION_MS, int(study_duration * ratio))
                 # 缩完仍可能超（两个都被 MIN 顶住时），再 sleep 把预算挣回来
