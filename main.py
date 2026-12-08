@@ -20,6 +20,7 @@ import argparse
 import shutil
 import subprocess
 import requests
+from collections import deque
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
 
@@ -166,9 +167,12 @@ def _now() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
-def render_recall_line(console: Console, spelling: str) -> None:
+def render_recall_line(console: Console, spelling: str, theme: str = "default") -> None:
     """渲染第一屏：单词以假乱真嵌进日志，单词高亮"""
-    template = random.choice(DISGUISE_RECALL)
+    if theme == "minimal":
+        console.print(Text(spelling, style="bold bright_green"))
+        return
+    template = random.choice(THEMES[theme]["recall"])
     line = template.format(
         ts=_now(), w=spelling,
         ver=f"{random.randint(1,5)}.{random.randint(0,9)}.{random.randint(0,99)}",
@@ -186,6 +190,18 @@ def render_recall_line(console: Console, spelling: str) -> None:
         console.print(text)
     else:
         console.print(Text(line, style="cyan"))
+
+
+def render_recall_lines(console, spelling, theme):
+    noise = THEMES[theme]["noise"]
+    if noise:
+        for _ in range(random.randint(2, 4)):
+            render_recall_line(console, random.choice(noise), theme)
+    render_recall_line(console, spelling, theme)
+
+
+def is_reveal_key(key):
+    return key == "\n" or (len(key) == 1 and key.isprintable())
 
 
 def render_answer_panel(console: Console, word: Dict[str, Any], status: Optional[str] = None) -> None:
@@ -257,9 +273,55 @@ FAILURE: Build failed with an exception.""",
 ]
 
 
-def trigger_boss(console: Console) -> None:
+THEMES = {
+    "default": {
+        "recall": DISGUISE_RECALL,
+        "noise": [
+            "config", "router", "cache", "logger", "session", "metrics",
+            "worker", "scheduler", "kafka-consumer", "pool", "redis",
+            "auth-middleware", "rate-limiter", "tracer", "queue-worker",
+        ],
+        "boss": FAKE_BOSS_OUTPUTS,
+    },
+    "backend": {
+        "recall": ('[{ts}] go test ./service/{w} ... ok',
+                   '[{ts}] [INFO] JVM gRPC handler {w} completed in {lat}ms',
+                   '[{ts}] [SQL] SELECT id FROM {w} LIMIT 1',
+                   '[{ts}] [DEBUG] Redis GET {w} -> hit',
+                   '[{ts}] [K8s] deployment/{w} rolled out'),
+        "noise": ("gateway", "orders", "billing", "inventory"),
+        "boss": ("io.grpc.StatusRuntimeException: DEADLINE_EXCEEDED\n"
+                 "    at io.grpc.stub.ClientCalls.blockingUnaryCall(ClientCalls.java:160)",),
+    },
+    "frontend": {
+        "recall": ('[{ts}] [vite] hmr update /src/{w}.tsx',
+                   '[{ts}] webpack compiled {w}.js ({sz} KiB)',
+                   '[{ts}] TypeScript / ESLint: checked {w}.ts',
+                   '[{ts}] npm run build --workspace {w}'),
+        "noise": ("header", "sidebar", "layout", "checkout"),
+        "boss": ("$ tsc --noEmit\nsrc/App.tsx(42,7): error TS2322: "
+                 "Type 'undefined' is not assignable to type 'string'.\nnpm ERR! Build failed",),
+    },
+    "ml": {
+        "recall": ('[{ts}] [PyTorch] Epoch {tid}: evaluating {w}',
+                   '[{ts}] [CUDA] kernel {w} finished in {lat}ms',
+                   '[{ts}] DataLoader: loaded batch from {w}',
+                   '[{ts}] tokenizer: added token "{w}"'),
+        "noise": ("encoder", "embeddings", "attention", "validation"),
+        "boss": ("Traceback (most recent call last):\n  File \"train.py\", line 87, in train\n"
+                 "    loss.backward()\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 512 MiB.",),
+    },
+    "minimal": {"recall": (), "noise": (), "boss": FAKE_BOSS_OUTPUTS},
+}
+
+
+def trigger_boss(console: Console, theme: str = "default") -> None:
+    stop()
     console.clear()
     for _ in range(28):
+        if theme not in ("default", "minimal"):
+            render_recall_line(console, random.choice(THEMES[theme]["noise"]), theme)
+            continue
         lv = random.choice(["DEBUG", "INFO", "WARN", "ERROR"])
         mod = random.choice(["main.py", "build.py", "compiler.py", "settings.py", "utils.py", "router.py"])
         act = random.choice([
@@ -275,7 +337,7 @@ def trigger_boss(console: Console) -> None:
         else:
             console.print(Text(line, style="dim"))
     console.print()
-    console.print(Text(random.choice(FAKE_BOSS_OUTPUTS), style="bright_red"))
+    console.print(Text(random.choice(THEMES[theme]["boss"]), style="bright_red"))
     console.print()
     console.print(Text("press any key to retry...", style="dim italic"))
 
@@ -298,6 +360,11 @@ def load_config(config_file: str = CONFIG_FILE) -> Dict[str, Any]:
             return json.load(f)
     except Exception:
         return {}
+
+
+def config_theme(config):
+    name = config.get("theme")
+    return name if isinstance(name, str) and name in THEMES else "default"
 
 
 async def restore_learning_session(
@@ -350,7 +417,8 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                         finished: int, total: int, data_dir: str,
                         record_enabled: bool = False,
                         hide_judge_hint: bool = False,
-                        add_count: int = 0, auto_speak: bool = False) -> Dict[str, Any]:
+                        add_count: int = 0, auto_speak: bool = False,
+                        theme: str = "default", limit: Optional[int] = None) -> Dict[str, Any]:
     """
     两屏式背词循环。
       Phase 1 (recall): 伪装日志显示拼写，按普通键显示释义。
@@ -417,14 +485,7 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                 client.last_error = ""
 
             # 上方铺几行假日志，真单词永远是最后一行——用户视线落到提示之上即可
-            noise_pool = [
-                "config", "router", "cache", "logger", "session", "metrics",
-                "worker", "scheduler", "kafka-consumer", "pool", "redis",
-                "auth-middleware", "rate-limiter", "tracer", "queue-worker",
-            ]
-            for _ in range(random.randint(2, 4)):
-                render_recall_line(console, random.choice(noise_pool))
-            render_recall_line(console, word["spelling"])  # 真单词 = 最后一行
+            render_recall_lines(console, word["spelling"], theme)
             if auto_speak and word["id"] != last_spoken_id:
                 speak(word["spelling"])
                 last_spoken_id = word["id"]
@@ -448,8 +509,7 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                         console.print(Text("  当前系统无法使用 say 发音", style="dim"))
                     continue
                 if kl == "b":
-                    stop()
-                    trigger_boss(console)
+                    trigger_boss(console, theme)
                     await async_read_key()
                     if judge_start is None:
                         break  # 重画召回屏
@@ -467,7 +527,7 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                     console.print(Text("  [!] 没有可回退的上一个单词", style="dim"))
                     continue
                 elif judge_start is None:
-                    if k != "\n" and not (len(k) == 1 and k.isprintable()):
+                    if not is_reveal_key(k):
                         continue
                     recall_duration_ms = int((time.monotonic() - recall_start) * 1000)
                 else:
@@ -528,6 +588,9 @@ async def learning_loop(client: MaimemoWSClient, console: Console,
                     }, data_dir)
                 stat = {"FAMILIAR": "known", "VAGUE": "fuzzy", "FORGET": "forgotten", "WELL_FAMILIAR": "mastered"}
                 stats[stat[status]] += 1
+                if limit is not None and len(learned) >= limit:
+                    console.print(Text(f"[提示] 已完成本次目标（{limit} 词）", style="bright_green"))
+                    break
                 # 提交成功 → 下一个单词直接来自响应
                 word = client.last_next_word
             elif client.is_alive:
@@ -569,6 +632,16 @@ def parse_add_count(value: str) -> int:
     except ValueError:
         pass
     raise argparse.ArgumentTypeError("加词数量必须是 1–1000 之间的整数")
+
+
+def parse_limit(value: str) -> int:
+    try:
+        limit = int(value)
+        if limit >= 1:
+            return limit
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("--limit 必须是正整数")
 
 
 def select_start_action(console, progress, config, config_file) -> Optional[int]:
@@ -626,13 +699,20 @@ def select_start_action(console, progress, config, config_file) -> Optional[int]
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="MoFish", description="在终端背墨墨单词、追加今日词量或查看本地统计。")
+    parser = argparse.ArgumentParser(prog="MoFish", description="在线背墨墨单词，或离线统计、快刷和导出学习记录。")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--stats", action="store_true", help="查看本地学习记录统计")
     actions.add_argument("--add", type=parse_add_count, metavar="N", help="从绑定词本追加 1–1000 个词并开始学习")
-    parser.add_argument("--days", type=int, help="只统计最近指定天数的记录（配合 --stats）")
+    actions.add_argument("--drill", action="store_true", help="离线快刷顽固词")
+    actions.add_argument("--export", choices=("words", "md", "anki"), help="导出本地顽固词")
+    parser.add_argument("-o", "--output", metavar="PATH", help="导出到 UTF-8 文件，默认输出到 stdout")
+    parser.add_argument("--days", type=int, help="只使用最近指定天数的记录（统计、快刷、导出）")
+    parser.add_argument("--limit", type=parse_limit, metavar="N", help="本次成功提交次数或离线选词数上限")
+    parser.add_argument("--theme", choices=THEMES, help="临时覆盖配置中的伪装皮肤")
     parser.add_argument("--config", metavar="PATH", help="配置文件路径，默认使用脚本目录下的 config.json")
     args = parser.parse_args(argv)
+    if args.output and not args.export:
+        parser.error("--output 需要配合 --export 使用")
 
     config_file = resolve_config_path(args.config)
     config = load_config(config_file)
@@ -640,6 +720,27 @@ def main(argv=None):
 
     if args.stats:
         print_stats(data_dir, args.days)
+        return
+    if args.drill or args.export:
+        records = load_session_records(data_dir)
+        if args.days is not None:
+            records, _ = filter_by_days(records, args.days)
+        words = collect_stubborn_words(group_by_spelling(records), min_bad=1)
+        frequent = [w for w in words if w["bad"] >= 2]
+        if frequent:
+            words = frequent
+        elif words:
+            print("没有至少两次模糊或忘记的词，本次使用标记过一次的词。", file=sys.stderr)
+        else:
+            print("所选范围内没有顽固词。请在设置中开启学习记录并背词后再试。", file=sys.stderr)
+            return
+        if args.limit is not None:
+            words = words[:args.limit]
+        if args.export:
+            export_words(words, args.export, args.output)
+        else:
+            drill_words(Console(), words, args.theme or config_theme(config),
+                        config.get("auto_speak", False), config.get("hide_judge_hint", False))
         return
 
     console = Console()
@@ -685,12 +786,14 @@ def main(argv=None):
                                       progress.get("total", 0), data_dir,
                                       record_enabled=config.get("record_enabled", False),
                                       hide_judge_hint=config.get("hide_judge_hint", False),
-                                      add_count=add_count, auto_speak=config.get("auto_speak", False)))
+                                      add_count=add_count, auto_speak=config.get("auto_speak", False),
+                                      theme=args.theme or config_theme(config), limit=args.limit))
     stats = result["stats"]
     learned = result["learned"]
 
     # 学习摘要
-    console.clear()
+    if args.limit is None or len(learned) < args.limit:
+        console.clear()
     console.print()
     table = Table(title="学习摘要", show_header=True, header_style="bold cyan")
     table.add_column("状态", style="white")
@@ -712,7 +815,7 @@ def main(argv=None):
 
 
 # ============================================================================
-# Stats CLI
+# 本地学习记录、快刷和导出
 # ============================================================================
 
 def parse_iso_ts(ts_str: str):
@@ -766,6 +869,97 @@ def filter_by_days(records, days: Optional[int]):
     return filtered, unknown_bucket
 
 
+def group_by_spelling(records):
+    groups = {}
+    for record in records:
+        groups.setdefault(record.get("spelling", ""), []).append(record)
+    return groups
+
+
+def collect_stubborn_words(groups, min_bad=2):
+    words = []
+    for spelling, records in groups.items():
+        bad = sum(r.get("response") in ("VAGUE", "FORGET") for r in records)
+        if spelling and bad >= min_bad:
+            count = len(records)
+            words.append({**records[-1], "count": count, "bad": bad, "rate": bad / count})
+    return sorted(words, key=lambda w: (-w["rate"], -w["count"]))
+
+
+def drill_words(console, words, theme, auto_speak, hide_judge_hint):
+    queue = deque(words)
+    passed = retries = 0
+    try:
+        while queue:
+            word = queue.popleft()
+            spelling = word["spelling"]
+            if auto_speak:
+                speak(spelling)
+            revealed = False
+            redraw = True
+            while True:
+                if redraw:
+                    console.clear()
+                    if revealed:
+                        render_answer_panel(console, word)
+                        if not hide_judge_hint:
+                            console.print(Text("  [1] 记住了   [2] 还没牢   [p] 发音   [b] boss   [q] 退出", style="dim"))
+                    else:
+                        render_recall_lines(console, spelling, theme)
+                        console.print(Text("  按任意普通键揭晓   [p] 发音   [b] boss   [q] 退出", style="dim italic"))
+                key = read_key()
+                action = key.lower()
+                redraw = False
+                if action == "q":
+                    return
+                if action == "p":
+                    if not speak(spelling):
+                        console.print(Text("  当前系统无法使用 say 发音", style="dim"))
+                elif action == "b":
+                    trigger_boss(console, theme)
+                    read_key()
+                    redraw = True
+                elif not revealed:
+                    if is_reveal_key(key):
+                        revealed = redraw = True
+                elif key in ("1", "2"):
+                    if key == "1":
+                        passed += 1
+                    else:
+                        queue.append(word)
+                        retries += 1
+                    break
+    finally:
+        stop()
+        console.print(Text(f"离线快刷摘要：通过 {passed} 词，重刷 {retries} 次。", style="cyan"))
+
+
+def export_words(words, fmt, output):
+    lines = []
+    if fmt == "md":
+        lines.extend(["| 单词 | 音标 | 顽固率 | 释义 |", "|---|---|---:|---|"])
+    for word in words:
+        spelling = " ".join(word["spelling"].replace("\t", " ").splitlines())
+        phonetic = word.get("phonetic_us") or word.get("phonetic_uk") or ""
+        meaning = word.get("interpretation") or ""
+        if fmt == "words":
+            lines.append(spelling)
+        elif fmt == "anki":
+            back = "<br>".join(f"{phonetic} {meaning}".strip().replace("\t", " ").splitlines())
+            lines.append(f"{spelling}\t{back}")
+        else:
+            cells = (spelling, phonetic, f"{int(word['rate'] * 100)}%", meaning)
+            cells = ["<br>".join(cell.splitlines()).replace("|", "\\|") for cell in cells]
+            lines.append("| " + " | ".join(cells) + " |")
+    content = "\n".join(lines)
+    if output:
+        with open(os.path.expanduser(output), "w", encoding="utf-8") as f:
+            print(content, file=f)
+        print(f"已导出 {len(words)} 个词到 {output}")
+    else:
+        print(content)
+
+
 def print_stats(data_dir: str, days: Optional[int]):
     console = Console()
 
@@ -792,13 +986,7 @@ def print_stats(data_dir: str, days: Optional[int]):
     mastered = sum(1 for r in records if r.get("response") == "WELL_FAMILIAR")
 
     # Unique words
-    seen = {}
-    for r in records:
-        sp = r.get("spelling", "")
-        if sp not in seen:
-            seen[sp] = []
-        seen[sp].append(r)
-
+    seen = group_by_spelling(records)
     unique_words = len(seen)
 
     avg_recall = 0.0
@@ -823,21 +1011,7 @@ def print_stats(data_dir: str, days: Optional[int]):
     console.print()
 
     # --- Block 2: 顽固词 Top 10 ---
-    stubborn = []
-    for sp, recs in seen.items():
-        cnt = len(recs)
-        bad = sum(1 for r in recs if r.get("response") in ("VAGUE", "FORGET"))
-        if bad >= 2:
-            last_rec = recs[-1]
-            stubborn.append({
-                "spelling": sp,
-                "count": cnt,
-                "bad": bad,
-                "rate": bad / cnt,
-                "interpretation": last_rec.get("interpretation", ""),
-            })
-    stubborn.sort(key=lambda x: (-x["rate"], -x["count"]))
-    stubborn = stubborn[:10]
+    stubborn = collect_stubborn_words(seen)[:10]
 
     if stubborn:
         console.print(Text("顽固词 Top 10（被标记 VAGUE/FORGET ≥ 2 次）", style="bold cyan"))
@@ -852,7 +1026,7 @@ def print_stats(data_dir: str, days: Optional[int]):
                 item["spelling"],
                 str(item["count"]),
                 rate_str,
-                item["interpretation"][:30],
+                item.get("interpretation", "")[:30],
             )
         console.print(t)
         console.print()
@@ -924,7 +1098,7 @@ def print_stats(data_dir: str, days: Optional[int]):
 # 交互式设置
 # ============================================================================
 
-def _render_settings_page(record: bool, hide_hint: bool, auto_speak: bool) -> None:
+def _render_settings_page(record: bool, hide_hint: bool, auto_speak: bool, theme: str) -> None:
     """渲染设置页。"""
     console = Console()
     console.clear()
@@ -942,7 +1116,9 @@ def _render_settings_page(record: bool, hide_hint: bool, auto_speak: bool) -> No
     console.print(Text(f"  [3] 自动朗读单词                    {cur3}", style="white"))
     console.print(Text("     在召回屏使用 macOS 的 say 朗读单词", style="dim"))
     console.print()
-    console.print(Text("  按 [1] / [2] / [3] 切换     按 [q] 返回", style="dim"))
+    console.print(Text(f"  [4] 伪装皮肤                        [{theme}]", style="white"))
+    console.print()
+    console.print(Text("  按 [1] / [2] / [3] / [4] 切换     按 [q] 返回", style="dim"))
 
 
 def run_settings(config: Dict[str, Any], config_file: str, console: Console) -> None:
@@ -950,9 +1126,11 @@ def run_settings(config: Dict[str, Any], config_file: str, console: Console) -> 
     record = config.get("record_enabled", False)
     hide_hint = config.get("hide_judge_hint", False)
     auto_speak = config.get("auto_speak", False)
+    theme = config_theme(config)
+    names = list(THEMES)
 
     while True:
-        _render_settings_page(record, hide_hint, auto_speak)
+        _render_settings_page(record, hide_hint, auto_speak, theme)
         k = read_key().lower()
         if k == "1":
             record = not record
@@ -960,6 +1138,9 @@ def run_settings(config: Dict[str, Any], config_file: str, console: Console) -> 
             hide_hint = not hide_hint
         elif k == "3":
             auto_speak = not auto_speak
+        elif k == "4":
+            theme = names[(names.index(theme) + 1) % len(names)]
+            config["theme"] = theme
         elif k != "q":
             continue
 

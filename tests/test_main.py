@@ -80,6 +80,27 @@ class StatsAndInputTests(unittest.TestCase):
                 else:
                     self.assertNotIn('"hyphenation"', output.getvalue())
 
+    def test_recall_skins_and_boss_errors(self):
+        errors = {"default": "django.db.utils", "backend": "DEADLINE_EXCEEDED",
+                  "frontend": "error TS2322", "ml": "CUDA out of memory", "minimal": "django.db.utils"}
+        with patch.object(main.random, "choice", side_effect=lambda options: options[0]):
+            for theme, error in errors.items():
+                with self.subTest(theme=theme):
+                    out = StringIO()
+                    console = Console(file=out, width=160)
+                    main.render_recall_lines(console, "echo", theme)
+                    lines = out.getvalue().splitlines()
+                    if theme == "minimal":
+                        self.assertEqual(lines, ["echo"])
+                    else:
+                        self.assertIn(len(lines), range(3, 6))
+                        self.assertIn("echo", lines[-1])
+                        if theme == "default":
+                            self.assertIn('Loading package "config"', lines[0])
+                            self.assertIn('Loading package "echo"', lines[-1])
+                    main.trigger_boss(console, theme)
+                    self.assertIn(error, out.getvalue())
+
     def test_readkey_normalization_and_ctrl_c(self):
         keys = ["\r", "\n", "a", "1", " ", "\x1b[A", "\x03"]
         with patch.object(main, "readchar") as reader:
@@ -120,6 +141,16 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
         self.client.progress = {}
         await self.learn(["q"])
         self.assertIn("[--------------------] --/--", self.output.getvalue())
+
+    async def test_limit_counts_only_successful_submits_and_keeps_server_progress(self):
+        self.client.last_next_word = NEXT
+        self.client.submit_response.side_effect = [False, True, True]
+        result = await self.learn([" ", "1", " ", "2", " ", "3"], limit=2)
+        self.assertEqual([w["status"] for w in result["learned"]], ["VAGUE", "FORGET"])
+        self.assertEqual(self.client.get_word.await_args_list, [call(), call()])  # 首次取词及失败后重取
+        self.assertEqual(self.output.getvalue().count("252/252"), 3)
+        self.assertIn("已完成本次目标（2 词）", self.output.getvalue())
+        self.client.close.assert_awaited_once()
 
     async def test_other_keys_cancel_mastered_and_stay_on_answer(self):
         result = await self.learn([" ", "4", "q", "4", "b", "4", "1", "2"], record_enabled=True)
@@ -301,6 +332,99 @@ class CliTests(unittest.TestCase):
     def run_cli(self, *args):
         main.main(["--config", str(self.config), *args])
 
+    def write_offline_history(self, **config):
+        self.config.write_text(json.dumps({"data_dir": "history", "record_enabled": True, **config}))
+        directory = self.root / "history"
+        now = datetime.now().astimezone()
+        for word, age, bad, total in [("old", 30, 4, 4), ("once", 0, 1, 1), ("lower", 2, 2, 4),
+                                      ("repeat", 2, 2, 3), ("echo", 2, 2, 2)]:
+            for i in range(total):
+                main.append_session_record({
+                    "spelling": word, "ts": (now - timedelta(days=age)).isoformat(),
+                    "response": "FORGET" if i < bad else "FAMILIAR",
+                    "phonetic_uk": "/test/", "interpretation": "第一行\t释义\r\n第二行",
+                }, directory)
+        return directory / "sessions.jsonl"
+
+    def test_drill_requeues_in_order_and_mutes_on_boss_and_exit(self):
+        history = self.write_offline_history(auto_speak=True)
+        before = history.read_bytes()
+        keys = ["\x1b[A", "b", "resume", "p", " ", "p", "b", "resume", "2", "\n", "1", "a", "1"]
+        with patch.object(main, "read_key", side_effect=keys), patch.object(main, "speak") as speak, \
+             patch.object(main, "stop") as stop:
+            self.run_cli("--drill", "--days", "7", "--limit", "2", "--theme", "minimal")
+        self.assertEqual(speak.call_args_list, [call("echo")] * 3 + [call("repeat"), call("echo")])
+        self.assertEqual(stop.call_count, 3)
+        self.assertEqual(re.findall(r'"word": "(\w+)"', self.output.getvalue()), ["echo", "echo", "repeat", "echo"])
+        self.assertIn("通过 2 词，重刷 1 次", self.output.getvalue())
+        self.assertEqual(history.read_bytes(), before)
+        self.ws.assert_not_called()
+        self.rest.assert_not_called()
+
+    def test_export_formats_and_utf8_file(self):
+        self.write_offline_history()
+        for fmt in ("words", "md", "anki"):
+            with self.subTest(fmt=fmt), redirect_stdout(StringIO()) as out:
+                self.run_cli("--export", fmt, "--days", "7", "--limit", "2")
+                content = out.getvalue()
+                if fmt == "words":
+                    self.assertEqual(content, "echo\nrepeat\n")
+                elif fmt == "md":
+                    self.assertIn("| repeat | /test/ | 66% |", content)
+                    self.assertIn("<br>第二行", content)
+                else:
+                    self.assertEqual([line.split("\t") for line in content.splitlines()],
+                                     [[w, "/test/ 第一行 释义<br>第二行"] for w in ("echo", "repeat")])
+                path = self.root / fmt
+                self.run_cli("--export", fmt, "--days", "7", "--limit", "2", "-o", str(path))
+                self.assertEqual(path.read_bytes(), content.encode("utf-8"))
+        self.ws.assert_not_called()
+        self.rest.assert_not_called()
+
+    def test_offline_empty_and_single_miss_fallback(self):
+        self.config.write_text("{}")
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            for action in [("--export", "words"), ("--drill",)]:
+                self.run_cli(*action)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(err.getvalue().count("开启学习记录"), 2)
+        self.write_offline_history(theme="minimal", hide_judge_hint=True)
+        with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out, \
+             patch.object(main, "read_key", side_effect=[" ", "q"]):
+            self.run_cli("--export", "words", "--days", "1")
+            self.run_cli("--drill", "--days", "1")
+            self.assertEqual(out.getvalue(), "once\n")
+            self.assertEqual(err.getvalue().count("标记过一次"), 2)
+        self.assertTrue(self.output.getvalue().startswith("once\n"))
+        self.assertNotIn("[1] 记住了", self.output.getvalue())
+        self.assertIn("通过 0 词，重刷 0 次", self.output.getvalue())
+        self.ws.assert_not_called()
+        self.rest.assert_not_called()
+
+    def test_theme_cycle_persists_each_key_and_cli_override_is_temporary(self):
+        self.config.write_text(json.dumps({"ws_token": "local-test", "theme": "typo"}))
+        def keys():
+            yield "s"
+            for expected in ("backend", "frontend", "ml", "minimal", "default"):
+                yield "4"
+                self.assertEqual(json.loads(self.config.read_text())["theme"], expected)
+            yield "q"
+            yield "y"
+        with patch.object(main, "read_key", side_effect=keys()), patch.object(main, "async_read_key", return_value="q"):
+            self.run_cli("--theme", "minimal")
+        self.assertIn("[default]", self.output.getvalue().split("[backend]")[0])
+        self.assertIn("\necho\n", self.output.getvalue())
+        self.assertEqual(json.loads(self.config.read_text())["theme"], "default")
+
+    def test_invalid_limits_and_conflicting_actions(self):
+        for args in [("--limit", "0"), ("--limit", "-1"), ("--limit", "1.5"),
+                     ("--add", "1", "--drill"), ("--stats", "--export", "words"), ("--drill", "--export", "md")]:
+            with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+                self.run_cli(*args)
+            self.assertEqual(exc.exception.code, 2)
+        self.ws.assert_not_called()
+        self.rest.assert_not_called()
+
     def test_add_range_and_help_exit_before_loading_config(self):
         with patch.object(main, "load_config") as load:
             for value in ("0", "1001", "1.5"):
@@ -322,11 +446,14 @@ class CliTests(unittest.TestCase):
     def test_direct_add_uses_config_and_adds_once_before_first_word(self):
         self.config.write_text(json.dumps({"ws_token": "custom"}))
         self.client.add_words.return_value = 48
-        with patch.object(main, "async_read_key", return_value="q"):
-            self.run_cli("--add", "50")
+        self.client.last_next_word = NEXT
+        with patch.object(main, "async_read_key", side_effect=[" ", "1"]):
+            self.run_cli("--add", "50", "--limit", "1")
         self.ws.assert_called_once_with("custom")
-        self.assertEqual(self.client.method_calls, [call.connect(), call.initialize(), call.add_words(50),
-                                                   call.get_word(), call.close()])
+        self.assertEqual([c[0] for c in self.client.method_calls],
+                         ["connect", "initialize", "add_words", "get_word", "submit_response", "close"])
+        self.client.add_words.assert_awaited_once_with(50)
+        self.assertIn("已完成本次目标（1 词）", self.output.getvalue())
         self.assertIn("Added 48 words", self.output.getvalue())
         self.rest.assert_not_called()
 

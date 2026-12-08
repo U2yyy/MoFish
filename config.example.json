@@ -4,5 +4,6 @@
     "data_dir": "data",
     "record_enabled": false,
     "hide_judge_hint": false,
-    "auto_speak": false
+    "auto_speak": false,
+    "theme": "default"
 }

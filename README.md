@@ -26,6 +26,8 @@ fake traceback。
   - [3. 获取 token](#3-获取-token)
   - [4. 跑起来](#4-跑起来)
 - [按键说明](#按键说明)
+- [学习记录与统计](#学习记录与统计)
+- [离线快刷与导出](#离线快刷与导出)
 - [协议 Writeup](#协议-writeup)
 - [免责声明](#免责声明)
 
@@ -164,6 +166,9 @@ cp config.example.json config.json     # macOS / Linux
 ```bash
 python main.py
 python main.py --add 50                      # 直接追加 50 个词并开始学习
+python main.py --limit 5                     # 成功提交 5 次后显示本次摘要
+python main.py --add 50 --limit 5            # 加入今日队列 50 词，本次只练 5 次
+python main.py --theme frontend              # 本次使用前端皮肤
 python main.py --config ~/study/config.json  # 指定配置文件
 python main.py -h                            # 查看全部参数（也可用 --help）
 ```
@@ -181,6 +186,7 @@ python main.py -h                            # 查看全部参数（也可用 --
 按 `y` 开背，或按 `a` 从已绑定词本追加 1–1000 个词后开背，输入数量时按回车或输入 `q` 返回菜单。
 已学完时可直接输入追加数量。`--add N` 在两种状态下都跳过菜单，实际加入数量由服务端返回。
 默认配置为脚本目录下的 `config.json`。相对 `data_dir` 按所选配置文件的目录解析。
+`--limit N` 接受正整数，每次成功判答都计入本次目标。屏幕顶部仍显示服务端的今日进度。
 
 > **常见踩坑**：
 > - 提示填写 `ws_token` → 检查提示中的配置文件路径及字段值。
@@ -214,6 +220,11 @@ python main.py -h                            # 查看全部参数（也可用 --
 
 在启动菜单按 `s` 进入设置，按 `3` 切换「自动朗读单词」（`auto_speak`，默认关闭）。
 开启后，进入学习和切换单词时，召回屏会自动朗读一次。
+
+设置页按 `4` 循环切换并保存皮肤，也可在配置中填写 `"theme": "default"`。
+`default` 保留原有日志，`backend`、`frontend`、`ml` 分别使用后端、前端和机器学习日志及对应的 Boss 报错。
+`minimal` 只高亮当前词，按 `b` 仍显示默认报错。省略或填错皮肤名会使用 `default`。
+`--theme` 只覆盖本次在线学习或离线快刷。
 
 ---
 
@@ -353,6 +364,27 @@ python main.py --stats --days 7  # 最近 7 天
 ```
 
 报告里有总览、顽固词 Top 10、秒杀词 Top 10、最近 14 天学习曲线。
+
+## 离线快刷与导出
+
+`--drill` 和 `--export` 仅读取本地 `sessions.jsonl`，无需 token。两者均支持 `--config PATH`。
+用 `--days N` 先筛选最近 N 天的记录，再按拼写统计。优先选至少两次「模糊／忘记」的词，
+按顽固率（模糊和忘记次数 ÷ 总提交次数）降序排列，同率时提交次数多的在前。
+若没有达到两次的词，就使用标记过一次的词。`--limit N` 取排序后的前 N 个。
+
+```bash
+python main.py --drill --days 7 --limit 10 --theme minimal
+python main.py --export words > words.txt
+python main.py --export md --days 7 -o review.md
+python main.py --export anki --limit 20 -o deck.tsv
+```
+
+快刷时按空格、回车或普通字符看答案。按 `1` 通过，按 `2` 把当前词放回队尾。
+`p` 发音、`b` 静音并切到 Boss 屏、`q` 结束并查看通过词数和重刷次数。快刷结果只在本轮有效。
+
+`words` 每行一个拼写，可导入墨墨云词本。`md` 输出拼写、音标、顽固率和释义的表格。
+`anki` 输出两列 TSV，正面是拼写，背面是音标和释义。在 Anki 中选择制表符分隔并允许 HTML 即可保留释义换行。
+默认向标准输出写纯文本，筛选提示写到标准错误。`-o PATH` 或 `--output PATH` 写入 UTF-8 文件。
 
 ## License
 
